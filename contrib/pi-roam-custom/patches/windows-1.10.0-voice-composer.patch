@@ -1,0 +1,130 @@
+--- a/apps/roam/plugins/coding/start-composer.tsx
++++ b/apps/roam/plugins/coding/start-composer.tsx
+@@ -29,6 +29,8 @@
+ import {
+ 	awaitWithContext,
+ 	type Context,
++	type SessionId,
++	plugin,
+ 	type Makes,
+ 	mayMake,
+ 	type RolePlaceRow,
+@@ -46,6 +48,7 @@
+ } from "@earendil-works/pi-roam/v1/sessions";
+ import {
+ 	ErrorLine,
++	namedContext,
+ 	type Held,
+ 	type Hold,
+ 	PiMark,
+@@ -112,6 +115,9 @@
+ const NO_READ = [] as const;
+ 
+ const WAITING: StartState = { kind: "waiting" };
++
++// An optional local voice plugin can create the same session a normal composer send would open.
++const VoiceStartContext=namedContext<((ctx:Context,created:(session:SessionId)=>void)=>Promise<void>)|undefined>(plugin("zt.hermes-voice").id("start-context"),undefined);
+ 
+ /** The start composer, its Where preset to `place` (see the file's head): `StartComposer`'s implementation. */
+ export function StartComposerImpl(props: StartComposerProps) {
+@@ -201,6 +207,7 @@
+ 			links.open({ kind: "workspace", workspace: session });
+ 		} else onStarted(session);
+ 	};
++	const beginVoiceSession=(ctx:Context,created:(session:SessionId)=>void)=>send([], {whenBusy:"followUp",to:"agent"},ctx,created);
+ 	// The location shown: the person's pick here, else the Defaults' (`null`: a scratch folder on This device).
+ 	const shownLocation = location === undefined ? defaults?.location : location;
+ 	// The folder the completions read there: a scratch folder has none yet (`null`: This device's home).
+@@ -272,6 +279,7 @@
+ 							<FirstLogin workspace={where} />
+ 						</div>
+ 					) : null}
++					<VoiceStartContext.Provider value={beginVoiceSession}>
+ 					<Composer
+ 						draft={`start/${place}`}
+ 						footer={footer}
+@@ -280,6 +288,7 @@
+ 						send={send}
+ 						where={writes}
+ 					/>
++					</VoiceStartContext.Provider>
+ 				</div>
+ 			</TranscriptColumn>
+ 		</AttachDrop>
+--- a/apps/roam/plugins/transcript/contract.web.ts
++++ b/apps/roam/plugins/transcript/contract.web.ts
+@@ -1031,6 +1031,12 @@
+ 	readonly insert: (value: string | readonly ComposerSegment[]) => void;
+ 	/** Puts the focus back in the text, at the caret. */
+ 	readonly focus: () => void;
++	/** Optional voice dictation bridge; writes and submits the actual composer draft, never a separate chat. */
++	readonly voiceDraft?: {
++		readonly read: () => { readonly text: string; readonly hasChips: boolean };
++		readonly append: (text: string) => boolean;
++		readonly submitAgent: () => boolean;
++	};
+ };
+ 
+ /**
+--- a/apps/roam/plugins/transcript/composer-buttons.tsx
++++ b/apps/roam/plugins/transcript/composer-buttons.tsx
+@@ -27,11 +27,11 @@
+ const PHONE_BUTTONS = 2;
+ 
+ /** The buttons of `slot`, where the composer writes; renders inside a `Composer.Root`. */
+-export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere }) {
++export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere; readonly onVoiceSubmit?: () => void }) {
+ 	const parts = useRegistry(ComposerParts);
+ 	const narrow = useNarrowViewport();
+ 	const actions = Composer.useActions<MessageChip>();
+-	const { slot, where } = props;
++	const { slot, where, onVoiceSubmit } = props;
+ 	const buttons = useMemo(() => buttonsOf(parts, slot), [parts, slot]);
+ 	const button = useMemo<ComposerButtonProps>(
+ 		() => ({
+@@ -40,8 +40,24 @@
+ 				actions.insert(typeof value === "string" ? value : [...value], { space: true });
+ 			},
+ 			focus: () => actions.focus({ at: "caret" }),
++			...(onVoiceSubmit === undefined ? {} : {voiceDraft: {
++				read: () => {
++					const value=actions.getValue();
++					return {text:value.filter((part):part is string=>typeof part==="string").join(""),hasChips:value.some(part=>typeof part!=="string")};
++				},
++				append: (text:string) => {
++					actions.focus({at:"end"});
++					return actions.insert(text,{space:true});
++				},
++				submitAgent: () => {
++					const value=actions.getValue();
++					if(value.some(part=>typeof part!=="string")||!value.filter((part):part is string=>typeof part==="string").join("").trim())return false;
++					onVoiceSubmit();
++					return true;
++				},
++			}}),
+ 		}),
+-		[actions, where],
++		[actions, where, onVoiceSubmit],
+ 	);
+ 	if (buttons.length === 0) return null;
+ 	// The row under the frame wraps instead: it has the column's width to itself.
+--- a/apps/roam/plugins/transcript/composer.tsx
++++ b/apps/roam/plugins/transcript/composer.tsx
+@@ -369,7 +369,7 @@
+ 					{chatOn === undefined || chatToggle === undefined ? null : (
+ 						<ChatToggle on={chatOn} toggle={chatToggle} />
+ 					)}
+-					{controls ? <ComposerButtons slot="controls" where={where} /> : null}
++					{controls ? <ComposerButtons slot="controls" where={where} onVoiceSubmit={()=>sendAs("followUp","agent")} /> : null}
+ 					<SendOrStop
+ 						other={chatOn === undefined ? undefined : otherTo(chatOn)}
+ 						sendAs={menu}
+@@ -378,7 +378,7 @@
+ 				</Composer.Controls>
+ 			</Composer.InputGroup>
+ 		),
+-		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle],
++		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle, sendAs],
+ 	);
+ 	// The completions look in the composer's place and in the places the draft's chips add.
+ 	const { location } = props;

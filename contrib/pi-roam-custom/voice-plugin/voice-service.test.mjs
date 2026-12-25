@@ -25,7 +25,8 @@ test("uses fixed endpoint and model and only returns SDP/id",async()=>{
  assert.equal(requests[0].options.body.get("sdp"),offer);
  const session=JSON.parse(requests[0].options.body.get("session"));
  assert.equal(session.model,"gpt-realtime-2.1-mini");
- assert.equal(session.audio.input.turn_detection.interrupt_response,true);
+ assert.equal(session.audio.input.turn_detection.interrupt_response,false);
+ assert.equal(session.audio.input.turn_detection.create_response,false);
  assert.equal(requests[0].options.redirect,"error");
  await service.stop(r.callId);
 });

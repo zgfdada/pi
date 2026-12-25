@@ -29,6 +29,8 @@ import { Heading, Text } from "@earendil-works/elanor-react";
 import {
 	awaitWithContext,
 	type Context,
+	type SessionId,
+	plugin,
 	type Makes,
 	mayMake,
 	type RolePlaceRow,
@@ -47,6 +49,7 @@ import {
 } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ErrorLine,
+	namedContext,
 	type Held,
 	type Hold,
 	PiMark,
@@ -114,6 +117,9 @@ type MakeTick = NonNullable<Held<typeof Workspace, readonly []>["can"]["make"]>;
 const NO_READ = [] as const;
 
 const WAITING: StartState = { kind: "waiting" };
+
+// An optional local voice plugin can create the same session a normal composer send would open.
+const VoiceStartContext=namedContext<((ctx:Context,created:(session:SessionId)=>void)=>Promise<void>)|undefined>(plugin("zt.hermes-voice").id("start-context"),undefined);
 
 /** The start composer, its Where preset to `place` (see the file's head): `StartComposer`'s implementation. */
 export function StartComposerImpl(props: StartComposerProps) {
@@ -206,6 +212,7 @@ function StartComposerAt({ place, onStarted }: StartComposerProps) {
 			links.open({ kind: "workspace", workspace: session });
 		} else onStarted(session);
 	};
+	const beginVoiceSession=(ctx:Context,created:(session:SessionId)=>void)=>send([], {whenBusy:"followUp",to:"agent"},ctx,created);
 	// The location shown: the person's pick here, else the Defaults' (`null`: a scratch folder on This device).
 	const shownLocation = location === undefined ? defaults?.location : location;
 	// The folder the completions read there: a scratch folder has none yet (`null`: This device's home).
@@ -277,6 +284,7 @@ function StartComposerAt({ place, onStarted }: StartComposerProps) {
 							<FirstLogin workspace={where} />
 						</div>
 					) : null}
+					<VoiceStartContext.Provider value={beginVoiceSession}>
 					<Composer
 						draft={`start/${place}`}
 						footer={footer}
@@ -285,6 +293,7 @@ function StartComposerAt({ place, onStarted }: StartComposerProps) {
 						send={send}
 						where={writes}
 					/>
+					</VoiceStartContext.Provider>
 				</div>
 			</TranscriptColumn>
 		</AttachDrop>

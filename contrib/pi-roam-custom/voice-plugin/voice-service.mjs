@@ -27,14 +27,14 @@ export function createVoiceService({keyProvider=localKey,fetcher=fetch,maxMs=10*
   catch(e){console.warn("zt.hermes-voice hangup:",e instanceof Error?e.message:"failed");return false;}
   finally{if(active===callId)active=null;}
  }
- async function start(sdp,signal,mode="standalone"){
+ async function start(sdp,signal){
   if(typeof sdp!=="string"||sdp.length>64000||!sdp.startsWith("v=0")||!sdp.includes("m=audio ")||!sdp.includes("m=application "))throw Error("Invalid microphone SDP");
   if(starting||active)throw Error("Voice call already active");
   starting=true;
   try{
    const data=new FormData();
    data.set("sdp",sdp);
-   data.set("session",JSON.stringify({type:"realtime",model:"gpt-realtime-2.1-mini",instructions:"You are a helpful spoken conversational assistant. Answer in the user's language, concisely. Do not impersonate or claim to perform local actions. No singing or music. If asked to do local work, tell the user to transfer the transcript to Pi chat.",output_modalities:["audio"],audio:{input:{noise_reduction:{type:"near_field"},transcription:{model:"gpt-transcribe"},turn_detection:{type:"server_vad",threshold:0.5,prefix_padding_ms:300,silence_duration_ms:650,create_response:mode!=="agent",interrupt_response:mode!=="agent"}},output:{voice:"alloy"}}}));
+   data.set("session",JSON.stringify({type:"realtime",model:"gpt-realtime-2.1-mini",instructions:"You are a speech transcription and rendering connection for Pi. Never answer independently. Only transcribe microphone input and render a supplied final Pi Agent answer when explicitly requested. Do not sing or call tools.",output_modalities:["audio"],audio:{input:{noise_reduction:{type:"near_field"},transcription:{model:"gpt-transcribe"},turn_detection:{type:"server_vad",threshold:0.5,prefix_padding_ms:300,silence_duration_ms:650,create_response:false,interrupt_response:false}},output:{voice:"alloy"}}}));
    const res=await request(ROOT,data,signal);
    const location=res.headers.get("location")??"", callId=location.split("/").at(-1);
    if(!ID.test(callId))throw Error("Realtime response missing call identifier");

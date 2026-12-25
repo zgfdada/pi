@@ -1,1 +1,8 @@
-{"name":"zt-hermes-voice","version":"0.2.0","type":"module","peerDependencies":{"@earendil-works/pi-roam":"^1.10.0"}}
+{
+  "name": "zt-hermes-voice",
+  "version": "0.3.0",
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.10.0"
+  }
+}

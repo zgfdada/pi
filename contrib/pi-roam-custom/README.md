@@ -6,20 +6,20 @@
 
 - Windows 原生文件夹选择：共用 sessions/location-page 页面添加 Windows Explorer 文件夹对话框，支持新建目录、默认目录继承、中文路径回填和取消。原有浏览器内目录选择保留。仅本机 Windows、已登录 owner、This device 且具有 Use 权限显示；服务端 owner 检查，固定命令，不增加监听端口。
 - 专项 MCP v1.2.0：图片生成/编辑、语音合成、语音识别、音频理解/对话、分类、向量、审核、模型列表；慢任务异步轮询与取消，不自动重试付费请求，输入限定于项目 inputs/outputs。
-- 实时语音 v0.2.0：当前会话 Agent 模式、独立双工模式、自动朗读开关；用户明确启动麦克风，自动识别意图后使用已配置 MCP，不要求额外指定工具，停止释放麦克风。当前会话模式是逐轮语音→文本→Agent→可选朗读，不是全双工打断。
+- 实时语音 v0.3.0：左键麦克风开始/停止；口述逐段写入真实输入框，持续安静10秒后原生 composer 自动提交，右键绿/灰切换自动朗读（默认开启）；没有独立通话面板或手动转写。新会话根据所选目录、模型、隐私正常创建，已有会话直接绑定，Agent 自动调用 MCP；回复文本保留在原会话，按需朗读。
 - 模型示例仅提供已配置的 28 个聊天模型元数据，不承诺所有模型可调用（以账户实际可用性为准）。
 
 ## 本地接入
 
 1. 使用官方 Windows Pi Roam 安装包。确认 pi-roam status、pi-roam config check，备份配置及源文件。Windows 原生选择器是内置 sessions 源码补丁：见本分支对 apps/roam/plugins/sessions/ 的四文件改动。仅当旧源文件与基准一致时才同步这四个文件到安装包的同名路径，并执行 pi-roam apply；内置模块的新远程契约可能需要在确认无活跃 worker 后执行 pi-roam restart，再刷新浏览器验证实际入口（本地实测 apply 返回成功但直到 restart 后入口才出现）。如果源码不同，先根据差异重新适配、隔离测试，再部署，不能直接覆盖整个目录。
 2. 保留现有模型和 MCP 配置，按 models.example.json 和 mcp.example.json 合并所需项，替换路径部分。不要提交实际配置。设置进程环境 OPENAI_API_KEY（官方配置格式为 $OPENAI_API_KEY）；Windows DPAPI 老部署也可使用 PI_ROAM_OPENAI_DPAPI_FILE 指明当前 Windows 用户加密的密钥文件，原部署默认本地 Pi credentials/hermes-openai.dpapi。不要把明文 key 写进仓库、启动参数或日志。
-3. 将 voice-plugin/ 放入 Pi 自己的 plugins 目录，确保 Pi 能解析官方插件 API。默认 Pi 可使用 pi-roam paths 找到路径，运行 pi-roam apply；在无活跃会话时按需要重启。
+3. 将 voice-plugin/ 放入 Pi 自己的 plugins 目录，确保 Pi 能解析官方插件 API。v0.3.0 需要本分支的 coding/start-composer.tsx 与 transcript/contract.web.ts、composer-buttons.tsx、composer.tsx 的窄补丁。Windows 1.10.0 build 202612211633 可在备份包目录后先用 patches/windows-1.10.0-voice-composer.patch 执行 git apply --check -p3，再 git apply -p3；其他版本在对应源码上重新合并，禁止直接覆盖不匹配的上游文件。默认 Pi 可使用 pi-roam paths 找到路径，运行 pi-roam apply；在无活跃会话时按需要重启。
 4. 将 special-adapter/ 放在自己的工作目录，优先使用 Pi bundled Node 和 ws；使用独立 Node 时在适配器目录运行 npm install --ignore-scripts。合并 MCP 示例后 pi-roam config check。普通聊天不经过该 MCP，付费生成工具只在用户实际需要时调用。
 5. 开启新的会话后检查 MCP 工具列表、语音按钮、默认路径；使用测试文件和隔离 Pi 验证。不要在现有用户会话里运行测试，也不要自动产生付费 API 调用。
 
 ## 测试与更新
 
-- 在 special-adapter 下运行 node --test adapter.test.mjs credential.test.mjs；在 voice-plugin 下运行 node --test voice-service.test.mjs agent-turn.test.mjs credential.test.mjs。全部用模拟 API，避免费用。实际部署验证包括原生对话框、中文子目录回填、默认工作位置刷新持久化、取消不修改、语音转写与当前会话回复。
+- 在 special-adapter 下运行 node --test adapter.test.mjs credential.test.mjs；在 voice-plugin 下运行 node --test voice-service.test.mjs agent-turn.test.mjs session-handoff.test.mjs silence-gate.test.mjs credential.test.mjs。全部用模拟 API，避免费用。实际部署验证包括原生对话框、中文子目录回填、默认工作位置刷新持久化、取消不修改、语音转写与当前会话回复。
 - 保持 fork 的 main 与 upstream/main 对齐，定制提交留在 custom/windows-hermes。上游更新时先 git fetch upstream，在独立测试分支 merge upstream/main，检查冲突和插件 API/模型变化，再跑测试并通过验收后更新实际安装。
 - 不自动推送上游、不自动发 PR、不自动修改生产服务。不上传 token、个人模型配置、数据库、录音、生成文件、测试会话或用户文件。
 - apply-native-folder.ps1 是守护式安装脚本：传入官方 npm 包目录，先使用 -WhatIf 检查；只在基准哈希完全匹配时备份并复制四个文件。已应用时不重复写入，上游变更或部分改动时拒绝覆盖。脚本本身不重启服务，完成后在无活跃 worker 时运行 pi-roam apply。

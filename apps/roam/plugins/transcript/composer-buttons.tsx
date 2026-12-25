@@ -27,11 +27,11 @@ type ButtonPart = Extract<ComposerPart, { readonly slot: "controls" | "footer" |
 const PHONE_BUTTONS = 2;
 
 /** The buttons of `slot`, where the composer writes; renders inside a `Composer.Root`. */
-export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere }) {
+export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere; readonly onVoiceSubmit?: () => void }) {
 	const parts = useRegistry(ComposerParts);
 	const narrow = useNarrowViewport();
 	const actions = Composer.useActions<MessageChip>();
-	const { slot, where } = props;
+	const { slot, where, onVoiceSubmit } = props;
 	const buttons = useMemo(() => buttonsOf(parts, slot), [parts, slot]);
 	const button = useMemo<ComposerButtonProps>(
 		() => ({
@@ -40,8 +40,24 @@ export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; read
 				actions.insert(typeof value === "string" ? value : [...value], { space: true });
 			},
 			focus: () => actions.focus({ at: "caret" }),
+			...(onVoiceSubmit === undefined ? {} : {voiceDraft: {
+				read: () => {
+					const value=actions.getValue();
+					return {text:value.filter((part):part is string=>typeof part==="string").join(""),hasChips:value.some(part=>typeof part!=="string")};
+				},
+				append: (text:string) => {
+					actions.focus({at:"end"});
+					return actions.insert(text,{space:true});
+				},
+				submitAgent: () => {
+					const value=actions.getValue();
+					if(value.some(part=>typeof part!=="string")||!value.filter((part):part is string=>typeof part==="string").join("").trim())return false;
+					onVoiceSubmit();
+					return true;
+				},
+			}}),
 		}),
-		[actions, where],
+		[actions, where, onVoiceSubmit],
 	);
 	if (buttons.length === 0) return null;
 	// The row under the frame wraps instead: it has the column's width to itself.

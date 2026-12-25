@@ -371,7 +371,7 @@ function PersonComposer(props: ComposerProps & { readonly person: PersonId }) {
 					{chatOn === undefined || chatToggle === undefined ? null : (
 						<ChatToggle on={chatOn} toggle={chatToggle} />
 					)}
-					{controls ? <ComposerButtons slot="controls" where={where} /> : null}
+					{controls ? <ComposerButtons slot="controls" where={where} onVoiceSubmit={()=>sendAs("followUp","agent")} /> : null}
 					<SendOrStop
 						other={chatOn === undefined ? undefined : otherTo(chatOn)}
 						sendAs={menu}
@@ -380,7 +380,7 @@ function PersonComposer(props: ComposerProps & { readonly person: PersonId }) {
 				</Composer.Controls>
 			</Composer.InputGroup>
 		),
-		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle],
+		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle, sendAs],
 	);
 	// The completions look in the composer's place and in the places the draft's chips add.
 	const { location } = props;

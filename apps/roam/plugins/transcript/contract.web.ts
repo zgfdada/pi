@@ -1031,6 +1031,12 @@ export type ComposerButtonProps = {
 	readonly insert: (value: string | readonly ComposerSegment[]) => void;
 	/** Puts the focus back in the text, at the caret. */
 	readonly focus: () => void;
+	/** Optional voice dictation bridge; writes and submits the actual composer draft, never a separate chat. */
+	readonly voiceDraft?: {
+		readonly read: () => { readonly text: string; readonly hasChips: boolean };
+		readonly append: (text: string) => boolean;
+		readonly submitAgent: () => boolean;
+	};
 };
 
 /**
