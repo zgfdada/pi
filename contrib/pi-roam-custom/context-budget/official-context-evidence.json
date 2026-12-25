@@ -1,0 +1,80 @@
+[
+  {
+    "after": 1050000,
+    "id": "gpt-5.4",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.4"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-5.5",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.5"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-5.6-luna",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-5.6-sol",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-5.6-terra",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6-astra",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-astra"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6-luna",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-luna"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6-sol",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-sol"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6.1-sol",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6.1-terra",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6.2-astra",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6.2-sol",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+  },
+  {
+    "after": 1050000,
+    "id": "gpt-6.3-astra",
+    "before": 272000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+  }
+]

@@ -1,0 +1,7 @@
+{
+  "$schema":"https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name":"zt.context-budget-default","version":"0.1.0",
+  "title":"Hermes 长上下文经济默认",
+  "description":"为已验证1.05M总窗口的Hermes模型保留272K计费分界前的原自动压缩行为。",
+  "requires":["pi.harness"]
+}

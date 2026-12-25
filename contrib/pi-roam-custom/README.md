@@ -23,3 +23,10 @@
 - 保持 fork 的 main 与 upstream/main 对齐，定制提交留在 custom/windows-hermes。上游更新时先 git fetch upstream，在独立测试分支 merge upstream/main，检查冲突和插件 API/模型变化，再跑测试并通过验收后更新实际安装。
 - 不自动推送上游、不自动发 PR、不自动修改生产服务。不上传 token、个人模型配置、数据库、录音、生成文件、测试会话或用户文件。
 - apply-native-folder.ps1 是守护式安装脚本：传入官方 npm 包目录，先使用 -WhatIf 检查；只在基准哈希完全匹配时备份并复制四个文件。已应用时不重复写入，上游变更或部分改动时拒绝覆盖。脚本本身不重启服务，完成后在无活跃 worker 时运行 pi-roam apply。
+
+## Context-budget overlay (Windows 1.10.0)
+
+- `patches/windows-1.10.0-context-budget.patch` is the tested release-specific overlay, not a blind replacement of newer upstream source. Apply it against the exact release tree (`git apply --check` first). Rebase the changes on newer upstream versions and test separately.
+- `context-budget/` contains the worker defaults, local provider-ID resolver, guarded metadata migration, official model evidence and engine boundary test. Provider IDs must be resolved locally and replaced in both template files; never commit the materialized instance ID or API credentials.
+- The footer, meter and remaining-token count follow the selected nominal budget. The popover separately reports the model's total window and effective compaction threshold; for verified long-priced models the 272K economy preset starts background compaction above 222,848 tokens, 512K above 512,000, 1M above 889,232, and maximum blocking above 922,000. These are preparation thresholds, not guarantees on an individual API call.
+- Unit tests: `node --experimental-strip-types --test apps/roam/plugins/transcript/context-budget.test.ts`. Installed engine boundary test: `node --experimental-strip-types contrib/pi-roam-custom/context-budget/verify-engine.mjs <pi-durable/dist/harness directory> <patched context-budget.ts>`. This tests the real engine policy resolver and exact threshold function with synthetic token counts and an eligible cut, not paid API requests.

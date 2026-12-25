@@ -1,0 +1,464 @@
+--- a/apps/roam/plugins/providers/catalog-models.ts
++++ b/apps/roam/plugins/providers/catalog-models.ts
+@@ -72,6 +72,6 @@
+ 		cost:
+ 			rates === undefined
+ 				? cost
+-				: { input: rates.input, output: rates.output, cacheRead: rates.cacheRead, cacheWrite: rates.cacheWrite },
++				: { input: rates.input, output: rates.output, cacheRead: rates.cacheRead, cacheWrite: rates.cacheWrite, ...(rates.tiers === undefined ? {} : { tiers: rates.tiers }) },
+ 	};
+ }
+--- a/apps/roam/plugins/providers/contract.ts
++++ b/apps/roam/plugins/providers/contract.ts
+@@ -134,7 +134,7 @@
+ export type LoginSourceInfo = Static<typeof LoginSourceInfo>;
+ 
+ /** A model's prices per million tokens: input, output, cache reads and writes. */
+-export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num() });
++export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num(), tiers: opt(arr(obj({ inputTokensAbove: num(), input: num(), output: num(), cacheRead: num(), cacheWrite: num() }))) });
+ 
+ /**
+  * A model's summary, as pickers, `models__list` and the Settings part show it (one model's definition: `definition`).
+--- a/apps/roam/plugins/providers/model-definitions.ts
++++ b/apps/roam/plugins/providers/model-definitions.ts
+@@ -13,7 +13,7 @@
+ 		name,
+ 		reasoning,
+ 		contextWindow,
+-		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite },
++		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, ...(cost.tiers === undefined ? {} : { tiers: cost.tiers.map(tier=>({ inputTokensAbove: tier.inputTokensAbove, input: tier.input, output: tier.output, cacheRead: tier.cacheRead, cacheWrite: tier.cacheWrite })) }) },
+ 	};
+ }
+ 
+--- a/apps/roam/plugins/transcript/figures.tsx
++++ b/apps/roam/plugins/transcript/figures.tsx
+@@ -5,6 +5,10 @@
+ // hit rate, so the model picker beside them keeps room: the context's popover then shows the cache's detail below its
+ // own.
+ 
++import type { SessionId } from "@earendil-works/pi-roam/v1";
++import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
++import { budgetLabel, ContextBudgetPicker, useContextBudget, LongPriceBadge, priceTooltip, tokens } from "./context-budget-control.tsx";
++import { budgetDisplaySize, budgetPriceTiers, crossedPriceTiers } from "./context-budget.ts";
+ import { Meter, Skeleton } from "@earendil-works/elanor-react";
+ import { Popover, useMessages, usePopup } from "@earendil-works/pi-roam/v1/web";
+ import { type ReactNode, type RefObject, useMemo, useRef, useState, useSyncExternalStore } from "react";
+@@ -19,10 +23,17 @@
+ export function ConversationFigures({
+ 	model,
+ 	size,
++	session, conversation, choice, busy, priceCost,
+ }: {
+ 	readonly model: ConversationModel;
+ 	readonly size: number | null | undefined;
++	readonly session: SessionId;
++	readonly conversation: ConversationKey;
++	readonly choice: ModelChoice | null | undefined;
++	readonly busy: boolean;
++  readonly priceCost?: import("./context-budget.ts").PriceCost;
+ }) {
++	const budget = useContextBudget({session, conversation, choice, size, busy, priceCost});
+ 	const { t } = useMessages(messages);
+ 	const state = useSyncExternalStore(model.subscribe, () => model.state());
+ 	const items = useSyncExternalStore(model.subscribe, () => model.items());
+@@ -33,28 +44,30 @@
+ 	const loading = state !== "ready";
+ 	const rate = last === undefined ? null : (cacheHitRate(last) ?? null);
+ 	const cost = spent?.cost.total ?? 0;
+-	const share = shareOf(context, size);
++	const displayedSize = budgetDisplaySize(size,budget.selected);
++	const share = shareOf(context, displayedSize);
+ 	const semantic = share === undefined || share < 0.8 ? "neutral" : share < 0.95 ? "warning" : "negative";
+ 	const cacheTrigger = useRef<HTMLButtonElement>(null);
++  const selectedPrice=priceTooltip(priceCost,budgetPriceTiers(priceCost,size,budget.selected));
++  const actualPrice=priceTooltip(priceCost,crossedPriceTiers(priceCost,context));
+ 	return (
+ 		<div className={styles.figures} data-composer-figures="">
+ 			<Figure
+ 				detail={
+ 					<>
+-						<ContextDetail context={context} size={size} />
++						<ContextDetail context={context} size={displayedSize} />
++						<ContextBudgetPicker budget={budget} />
+ 						<WhileHidden trigger={cacheTrigger}>
+ 							<CacheDetail heading="part" last={last} spent={spent} />
+ 						</WhileHidden>
+ 					</>
+ 				}
+ 				kind="context"
+-				name={
+-					loading || size === undefined
++				name={(loading || size === undefined
+ 						? t("contextName")
+ 						: context === undefined
+ 							? t("contextUnknownName")
+-							: t("contextFigureName", context, size)
+-				}
++							: t("contextFigureName", context, displayedSize)) + (budget.choices.length && size != null ? ` · 点击调整上下文预算：${budgetLabel(budget.selected, size, budget.key)}` : "") + (selectedPrice ? ` · ${selectedPrice}` : "")}
+ 			>
+ 				{/*
+ 				 * Near the window's end, where compaction comes: a warning from 80%, negative from 95%. Hidden from
+@@ -73,7 +86,10 @@
+ 				</Meter.Root>
+ 				<Shown loading={loading || size === undefined} sample="0.0K/000K">
+ 					{context === undefined ? t("noFigure") : t("tokenCount", context)}
+-					{t("contextSize", size ?? null)}
++					{displayedSize!=null ? `/${tokens(displayedSize)}` : t("contextSize", null)}
++					{size != null && budget.choices.length ? <span data-context-budget-current="" title="点击调整上下文预算">{budget.selected === "max" ? " ▾" : ` · ${budgetLabel(budget.selected, size, budget.key)} ▾`}</span> : null}
++          {selectedPrice ? <> <LongPriceBadge title={selectedPrice} /></> : null}
++          {actualPrice ? <> <LongPriceBadge title={"当前记录的上下文可能超过下一次输入的费率分界；"+actualPrice} actual /></> : null}
+ 				</Shown>
+ 			</Figure>
+ 			<Figure
+@@ -149,7 +165,7 @@
+ 	const popup = usePopup();
+ 	return (
+ 		<Popover.Root popup={popup}>
+-			<Popover.Trigger aria-label={name} className={styles.figure} data-figure={kind} ref={triggerRef}>
++			<Popover.Trigger aria-label={name} title={kind === "context" ? name : undefined} className={styles.figure} data-figure={kind} ref={triggerRef}>
+ 				{children}
+ 			</Popover.Trigger>
+ 			<Popover.Portal>
+@@ -168,7 +184,7 @@
+ type PartKey = "used" | "read" | "written" | "input" | "output";
+ 
+ /**
+- * The context in detail: the part used and the room left of the model's window (`size`); `context` undefined: not
++ * The context in detail: the part used and the room left of the selected nominal budget (`size`); `context` undefined: not
+  * known until earlier messages load.
+  */
+ function ContextDetail({ context, size }: { context: number | undefined; size: number | null | undefined }) {
+@@ -181,8 +197,8 @@
+ 			figure={share === undefined ? used : t("contextShare", share)}
+ 			foot={
+ 				<Foot label={t("contextFree")}>
+-					{known && context !== undefined ? t("tokenCount", Math.max(size - context, 0)) : t("noFigure")}
+-					{known ? <span className={styles.of}> {t("contextOf", size)}</span> : null}
++					{known && context !== undefined ? tokens(Math.max(size - context, 0)) : t("noFigure")}
++					{known ? <span className={styles.of}> / {tokens(size)}</span> : null}
+ 				</Foot>
+ 			}
+ 			parts={[{ key: "used", label: t("contextUsed"), value: context ?? 0, shown: used }]}
+--- a/apps/roam/plugins/transcript/session-composer.tsx
++++ b/apps/roam/plugins/transcript/session-composer.tsx
+@@ -193,11 +193,12 @@
+ 		[],
+ 	);
+ 	const size = contextWindow(shownModels, choice.chosen);
++  const priceCost=shownModels?.find(row=>row.provider===choice.chosen?.provider)?.models.find(info=>info.model===choice.chosen?.model)?.cost;
+ 	const footer = useMemo(
+ 		() => (
+ 			<ComposerFooterView
+ 				BuiltIn={ComposerFooterImpl}
+-				figures={<ConversationFigures model={model} size={size} />}
++				figures={<ConversationFigures model={model} size={size} session={session} conversation={conversation} choice={choice.chosen} busy={busy} priceCost={priceCost} />}
+ 				location={<SessionLocation conversation={conversation} look="icon" session={session} />}
+ 				pickers={
+ 					<FooterPicker
+@@ -210,7 +211,7 @@
+ 				}
+ 			/>
+ 		),
+-		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size],
++		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size, busy, priceCost],
+ 	);
+ 	// The feed's Configure, whose `compact` runs through an action of its own on it: the feed stays held while a
+ 	// compaction is out (the composer's own action, which runs `send`, names no object). `overlap`: a second one while
+--- /dev/null
++++ b/apps/roam/plugins/transcript/context-budget.ts
+@@ -0,0 +1,99 @@
++// Context-budget presets are local compaction targets, not provider window overrides.
++export const MAX_BUDGET = "max" as const;
++export const ECONOMY_BUDGET = 272_000 as const;
++export type ContextBudget = number | typeof MAX_BUDGET;
++export type ShownContextBudget = ContextBudget | "custom";
++
++export type BudgetPolicy = {enabled?:boolean; reserveTokens?:number; keepRecentTokens?:number; backgroundTokens?:number};
++export type BudgetSettings = BudgetPolicy & {modelOverrides?:Record<string,BudgetPolicy>};
++const PRESETS = [128_000,272_000,512_000,1_000_000] as const;
++export const LONG_MODELS = [
++  "gpt-5.4","gpt-5.4-pro","gpt-5.5","gpt-5.5-pro","gpt-5.6-luna","gpt-5.6-sol","gpt-5.6-terra",
++  "gpt-6-astra","gpt-6-luna","gpt-6-sol","gpt-6.1-sol","gpt-6.1-terra",
++  "gpt-6.2-astra","gpt-6.2-sol","gpt-6.3-astra",
++] as const;
++export const LONG_WINDOW = 1_050_000;
++export const LONG_INPUT_LIMIT = 922_000;
++export const LONG_ECONOMY_TARGET = 222_848;
++export const LONG_BACKGROUND_MARGIN = 32_768;
++export const LONG_PROVIDER_ID = "__HERMES_PROVIDER_UUID__";
++const LONG_KEYS = new Set<string>(LONG_MODELS.map(id=>LONG_PROVIDER_ID+"/"+id));
++export function isLongPricedModel(key: string|undefined, window: unknown): boolean {
++  return window === LONG_WINDOW && key!==undefined && LONG_KEYS.has(key);
++}
++function knownWindow(window: unknown): window is number {
++  return typeof window === "number" && Number.isSafeInteger(window) && window > 0;
++}
++export function budgetChoices(window: unknown): readonly ContextBudget[] {
++  return knownWindow(window) ? [...PRESETS.filter(budget=>budget<window), MAX_BUDGET] : [];
++}
++export function budgetChoicesFor(key:string|undefined, window: unknown): readonly ContextBudget[] {
++  return budgetChoices(window);
++}
++export function budgetPolicy(window:number,budget:number): Required<BudgetPolicy> {
++  if (!budgetChoices(window).includes(budget)) throw new RangeError("Unsupported context budget");
++  const reserveTokens=Math.max(1,Math.min(16_384,Math.floor(window/8)));
++  const blocking=window-reserveTokens;
++  const target=Math.min(budget,blocking);
++  return {enabled:true,reserveTokens,keepRecentTokens:Math.min(20_000,Math.max(4_000,Math.floor(target/4))),backgroundTokens:blocking-target};
++}
++/** Long priced models reserve output headroom; 1M preset retains background margin, max uses blocking threshold. */
++export function longPolicy(budget:ContextBudget): Required<BudgetPolicy> {
++  if (!budgetChoicesFor(LONG_PROVIDER_ID+"/gpt-6-luna",LONG_WINDOW).includes(budget)) throw new RangeError("Unsupported long context budget");
++  const target=budget===ECONOMY_BUDGET?LONG_ECONOMY_TARGET:budget===MAX_BUDGET?LONG_INPUT_LIMIT:Math.min(budget,LONG_INPUT_LIMIT-LONG_BACKGROUND_MARGIN);
++  return {enabled:true,reserveTokens:LONG_WINDOW-LONG_INPUT_LIMIT,keepRecentTokens:Math.min(20_000,Math.max(4_000,Math.floor(target/4))),backgroundTokens:LONG_INPUT_LIMIT-target};
++}
++export function longDefaultSettings(keys: readonly string[]): BudgetSettings {
++  return {modelOverrides:Object.fromEntries(keys.map(key=>[key,longPolicy(ECONOMY_BUDGET)]))};
++}
++export function budgetPolicyFor(key: string|undefined, window:number,budget:ContextBudget): Required<BudgetPolicy>|undefined {
++  return isLongPricedModel(key,window)?longPolicy(budget):typeof budget==="number"?budgetPolicy(window,budget):undefined;
++}
++export function budgetTarget(window:number,policy:Required<BudgetPolicy>):number {
++  return window-policy.reserveTokens-policy.backgroundTokens;
++}
++function samePolicy(left:BudgetPolicy,right:Required<BudgetPolicy>):boolean {
++  return left.enabled===right.enabled&&left.reserveTokens===right.reserveTokens&&left.keepRecentTokens===right.keepRecentTokens&&left.backgroundTokens===right.backgroundTokens;
++}
++export function readBudget(settings:BudgetSettings|null|undefined,key:string,window:unknown):ShownContextBudget {
++  const saved=settings?.modelOverrides?.[key];
++  if(saved===undefined)return isLongPricedModel(key,window)?ECONOMY_BUDGET:MAX_BUDGET;
++  if(!knownWindow(window))return "custom";
++  for(const budget of budgetChoicesFor(key,window)){
++    const policy=budgetPolicyFor(key,window,budget);
++    if(policy&&samePolicy(saved,policy))return budget;
++  }
++  return "custom";
++}
++/** Only the selected model's policy changes; economy clears the explicit override to the run default. */
++export function changeBudget(settings:BudgetSettings|null|undefined,key:string,window:number,budget:ContextBudget):BudgetSettings|null {
++  if(!key||!budgetChoicesFor(key,window).includes(budget))throw new RangeError("Unsupported context budget");
++  const {modelOverrides,...common}=settings??{};
++  const models={...modelOverrides};
++  const policy=budgetPolicyFor(key,window,budget);
++  if((isLongPricedModel(key,window)&&budget===ECONOMY_BUDGET)||policy===undefined)delete models[key];
++  else models[key]=policy;
++  const next={...common,...(Object.keys(models).length?{modelOverrides:models}:{})};
++  return Object.keys(next).length?next:null;
++}
++
++export type PriceRates = {input:number;output:number;cacheRead:number;cacheWrite:number};
++export type PriceTier = PriceRates & {inputTokensAbove:number};
++export type PriceCost = PriceRates & {tiers?:readonly PriceTier[]};
++/** Only price tiers with increased rates are warnings; the pricing model's threshold is authoritative. */
++export function crossedPriceTiers(cost:PriceCost|undefined, tokens:number|undefined):readonly PriceTier[] {
++  if(!cost || tokens===undefined)return [];
++  return (cost.tiers??[]).filter(tier=>Number.isFinite(tier.inputTokensAbove)&&tier.inputTokensAbove>0&&tokens>tier.inputTokensAbove&&
++    (["input","output","cacheRead","cacheWrite"] as const).some(key=>tier[key]>cost[key]))
++    .sort((a,b)=>a.inputTokensAbove-b.inputTokensAbove);
++}
++export function budgetPriceTiers(cost:PriceCost|undefined,window:unknown,budget:ShownContextBudget):readonly PriceTier[] {
++  return crossedPriceTiers(cost,budget===MAX_BUDGET&&knownWindow(window)?window:typeof budget==="number"?budget:undefined);
++}
++export function hasLongPriceRisk(cost:PriceCost|undefined,window:unknown,budget:ShownContextBudget):boolean {
++  return budgetPriceTiers(cost,window,budget).length>0;
++}
++/** Nominal selected budget for the meter; actual compaction threshold is presented separately. */
++export function budgetDisplaySize(window: number | null | undefined, budget: ShownContextBudget): number | null | undefined {
++  return knownWindow(window) && typeof budget === "number" ? Math.min(window,budget) : window;
++}
+--- /dev/null
++++ b/apps/roam/plugins/transcript/context-budget-control.tsx
+@@ -0,0 +1,93 @@
++import type { SessionId } from "@earendil-works/pi-roam/v1";
++import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
++import { useAction } from "@earendil-works/pi-roam/v1/web";
++import { useSessionAgent } from "@earendil-works/pi-roam/v1/web/sessions";
++import { useRef, useState } from "react";
++import { MAX_BUDGET, ECONOMY_BUDGET, isLongPricedModel, budgetChoicesFor, budgetPolicyFor, budgetTarget, changeBudget, readBudget, budgetPriceTiers, type ContextBudget, type ShownContextBudget, type PriceCost, type PriceTier } from "./context-budget.ts";
++
++export function tokens(n: number) {
++  return n>=1_000_000 ? `${Number((n/1_000_000).toFixed(4))}M` : `${Number((n/1000).toFixed(1))}K`;
++}
++export function budgetLabel(budget: ShownContextBudget, size: number, key?:string) {
++  return budget===MAX_BUDGET?`模型最大（${tokens(size)}）`:budget==="custom"?"自定义":budget===ECONOMY_BUDGET&&isLongPricedModel(key,size)?"272K 经济":tokens(budget);
++}
++export function priceTooltip(cost:PriceCost|undefined,tiers:readonly PriceTier[]) {
++  if(!cost||!tiers.length)return "";
++  const rates=[["input","输入"],["cacheRead","缓存读取"],["cacheWrite","缓存写入"],["output","输出"]] as const;
++  const describe=(tier:PriceTier)=>`实际输入超过${tokens(tier.inputTokensAbove)}（${tier.inputTokensAbove.toLocaleString("zh-CN")} Token）才进入该计费档：${rates.map(([key,label])=>cost[key]>0?`${label}${Number((tier[key]/cost[key]).toFixed(3))}倍`:tier[key]===0?`${label}0`:`${label}由0升至${tier[key]}美元/百万Token`).join("、")}。`;
++  return tiers.map(describe).join("")+"选择档位本身不收费。";
++}
++export function LongPriceBadge({title,actual=false}: {title:string;actual?:boolean}) {
++  return <span data-long-price-badge={actual?"context":"budget"} title={title} style={{display:"inline-block",borderRadius:3,padding:"1px 3px",background:"#fff0d6",color:"#90400a",fontWeight:600,fontSize:"0.86em",whiteSpace:"nowrap"}}>{actual?"上下文已过加价分界":"长上下文加价"}</span>;
++}
++export function useContextBudget({session, conversation, choice, size, busy, priceCost}: {
++  session: SessionId;
++  conversation: ConversationKey;
++  choice: ModelChoice | null | undefined;
++  size: number | null | undefined;
++  busy: boolean;
++  priceCost?: PriceCost;
++}) {
++  const hold = useSessionAgent(session, ["settings"] as const);
++  const agent = hold.kind === "ready" ? hold.held : undefined;
++  const saved = agent?.data.settings.rows.find(row => row.conversation === conversation)?.compaction;
++  const configure = agent?.can.configure;
++  const key = choice ? `${choice.provider}/${choice.model}` : undefined;
++  const selected = key ? readBudget(saved, key, size) : MAX_BUDGET;
++  const choices = budgetChoicesFor(key,size);
++  const { overlap } = useAction(configure);
++  const pendingRef = useRef(false);
++  const [pending, setPending] = useState(false);
++  const [status, setStatus] = useState<{key?:string;text:string}>();
++  const disabled = !key || size == null || !configure || busy || pending || !choices.length;
++  async function choose(next: ContextBudget) {
++    if (disabled || pendingRef.current || !key || size == null || !configure || selected === next) return;
++    pendingRef.current = true;
++    setPending(true);
++    setStatus(undefined);
++    try {
++      const compaction = changeBudget(saved, key, size, next);
++      const result = await overlap(ctx => configure.setCompaction({conversation, compaction}, ctx));
++      setStatus({key,text:result.kind==="done"?"已保存；后续模型请求使用该策略。":`设置失败：${result.error}`});
++    } catch (error) {
++      setStatus({key,text:`设置失败：${String(error)}`});
++    } finally {
++      pendingRef.current = false;
++      setPending(false);
++    }
++  }
++  return {key,size,choices,selected,disabled,busy,pending,status:status?.key===key?status?.text:undefined,choose,priceCost};
++}
++
++export function ContextBudgetPicker({budget}: {budget: ReturnType<typeof useContextBudget>}) {
++  const {key,size,choices,selected,disabled,busy,pending,status,choose,priceCost}=budget;
++  if (size == null || !choices.length) return null;
++  const priced=isLongPricedModel(key,size);
++  const policy=selected==="custom"?undefined:budgetPolicyFor(key,size,selected);
++  const target=policy?budgetTarget(size,policy):undefined;
++  return (
++    <section aria-label="上下文预算设置" data-context-budget-picker="" style={{borderTop:"1px solid var(--semantic-color-border-default,#8885)",marginTop:8,paddingTop:8,maxWidth:300}}>
++      <strong>上下文预算</strong>
++      <div role="group" aria-label="提前压缩档位" style={{display:"flex",flexWrap:"wrap",gap:6,marginBlock:8}}>
++        {choices.map(option => {
++          const label=budgetLabel(option,size,key);
++          const picked=option===selected;
++          const tiers=budgetPriceTiers(priceCost,size,option);
++          const warning=priceTooltip(priceCost,tiers);
++          const optionPolicy=budgetPolicyFor(key,size,option);
++          const threshold=optionPolicy?budgetTarget(size,optionPolicy):undefined;
++          return <button key={option} type="button" aria-pressed={picked} disabled={disabled||picked} data-context-budget={option}
++            title={(threshold===undefined?"恢复继承的自动压缩策略；不改变模型窗口":`名义档位 ${label}，压缩目标约 ${tokens(threshold)}；非输入硬上限`)+`。模型总窗口：${size.toLocaleString("zh-CN")} Token。`+warning}
++            style={{padding:"5px 8px",borderRadius:5,font:"inherit",cursor:disabled||picked?"default":"pointer",border:picked?"1px solid currentColor":"1px solid var(--semantic-color-border-default,#8885)",color:"inherit",background:picked?"var(--semantic-color-background-fill-ghost-neutral-active,#8883)":"transparent",fontWeight:picked?600:400,opacity:disabled&&!picked?0.6:1}}
++            onClick={()=>void choose(option)}>{picked?"✓ ":""}{label}{warning?<> <LongPriceBadge title={warning}/></>:null}</button>;
++        })}
++      </div>
++      <div style={{fontSize:"0.9em",lineHeight:1.45}}>
++        {target!==undefined?`当前压缩目标约 ${tokens(target)}。`:selected==="custom"?"当前使用自定义压缩策略。":"当前继承默认压缩策略。"}
++        模型真实总窗口为 {tokens(size)}。{priced?"最大输入约922K；272K默认经济档约222.8K提前压缩。":""} 压缩并非硬上限，旧聊天保留；摘要可能产生模型费用。
++        {priceCost?.tiers?.length?" 长价按实际输入跨越该模型费率分界计算，选档本身不收费。":""}
++      </div>
++      <div role="status" style={{fontSize:"0.9em",marginTop:4}}>{pending?"正在保存…":busy?"当前会话运行中，结束后可修改。":status}</div>
++    </section>
++  );
++}
+--- /dev/null
++++ b/apps/roam/plugins/transcript/context-budget.test.ts
+@@ -0,0 +1,97 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { budgetChoices, budgetPolicy, budgetTarget, readBudget, changeBudget, MAX_BUDGET, ECONOMY_BUDGET, isLongPricedModel, longDefaultSettings, budgetChoicesFor, hasLongPriceRisk, crossedPriceTiers, budgetPriceTiers, LONG_PROVIDER_ID } from "./context-budget.ts";
++
++test("272K model exposes fixed presets below model maximum", () => {
++ assert.deepEqual(budgetChoices(272000), [128000,MAX_BUDGET]);
++});
++test("exact maximum is deduplicated and larger presets hidden", () => {
++ assert.deepEqual(budgetChoices(128000), [MAX_BUDGET]);
++ assert.deepEqual(budgetChoices(32000), [MAX_BUDGET]);
++ assert.deepEqual(budgetChoices(1050000), [128000,272000,512000,1000000,MAX_BUDGET]);
++});
++test("no choices when model context is missing or invalid", () => {
++ for(const v of [undefined,null,NaN,Infinity,-1,0,1.5]) assert.deepEqual(budgetChoices(v),[]);
++});
++test("preserves safe reserve and triggers background compaction at nominal threshold", () => {
++ assert.deepEqual(budgetPolicy(272000,128000),{enabled:true,reserveTokens:16384,keepRecentTokens:20000,backgroundTokens:127616});
++ assert.equal(budgetTarget(272000,budgetPolicy(272000,128000)),128000);
++ assert.equal(budgetTarget(280000,budgetPolicy(280000,272000)),263616);
++ assert.equal(budgetPolicy(280000,272000).backgroundTokens,0);
++});
++test("rejects hidden or invalid budget requests", () => {
++ for(const v of [0,32001,272000,512000,NaN]) assert.throws(()=>budgetPolicy(272000,v));
++});
++test("model-specific choices roundtrip without altering another model or global policy", () => {
++ const saved={keepRecentTokens:12345, modelOverrides:{"provider/other":{backgroundTokens:113}}};
++ const changed=changeBudget(saved,"provider/model",272000,128000);
++ assert.equal(readBudget(changed,"provider/model",272000),128000);
++ assert.equal(changed.keepRecentTokens,12345);
++ assert.deepEqual(changed.modelOverrides["provider/other"],{backgroundTokens:113});
++ assert.deepEqual(saved,{keepRecentTokens:12345,modelOverrides:{"provider/other":{backgroundTokens:113}}});
++ assert.equal(readBudget(changed,"provider/other",272000),"custom");
++ assert.equal(readBudget(changed,"provider/new",272000),MAX_BUDGET);
++});
++test("model maximum only removes the target override and returns null for empty settings", () => {
++ const changed=changeBudget(null,"provider/model",272000,128000);
++ assert.equal(changeBudget(changed,"provider/model",272000,MAX_BUDGET),null);
++ const saved={enabled:false,modelOverrides:{"provider/other":{enabled:false},"provider/model":{enabled:true}}};
++ assert.deepEqual(changeBudget(saved,"provider/model",272000,MAX_BUDGET),{enabled:false,modelOverrides:{"provider/other":{enabled:false}}});
++});
++test("changed underlying model window does not mislabel stale policy", () => {
++ const changed=changeBudget(null,"provider/model",280000,272000);
++ assert.equal(readBudget(changed,"provider/model",128000),"custom");
++});
++
++const longKey = LONG_PROVIDER_ID+"/gpt-6-luna";
++test("verified long-priced model defaults to the old economic threshold", () => {
++ assert.equal(isLongPricedModel(longKey,1050000), true);
++ assert.equal(isLongPricedModel(longKey,272000), false);
++ assert.equal(isLongPricedModel("other/gpt-6-luna",1050000), false);
++ assert.equal(readBudget(null,longKey,1050000),ECONOMY_BUDGET);
++ const defaults=longDefaultSettings([longKey]);
++ assert.equal(budgetTarget(1050000,defaults.modelOverrides[longKey]),222848);
++ assert.equal(defaults.modelOverrides[longKey].reserveTokens,128000);
++ assert.deepEqual(budgetChoicesFor(longKey,1050000),[128000,ECONOMY_BUDGET,512000,1000000,MAX_BUDGET]);
++});
++test("long-priced model maximum is explicit, persistent and capped safely", () => {
++ const long=changeBudget(null,longKey,1050000,MAX_BUDGET);
++ assert.equal(readBudget(long,longKey,1050000),MAX_BUDGET);
++ assert.equal(budgetTarget(1050000,long.modelOverrides[longKey]),922000);
++ const million=changeBudget(long,longKey,1050000,1000000);
++ assert.equal(readBudget(million,longKey,1050000),1000000);
++ assert.equal(budgetTarget(1050000,million.modelOverrides[longKey]),889232);
++ assert.equal(changeBudget(million,longKey,1050000,ECONOMY_BUDGET),null);
++ assert.equal(readBudget(null,longKey,1050000),ECONOMY_BUDGET);
++});
++
++const dynamicCost={input:2,output:4,cacheRead:.2,cacheWrite:2,tiers:[{inputTokensAbove:272000,input:4,output:6,cacheRead:.4,cacheWrite:4}]};
++test("premium pricing warning follows each model's actual prices",()=>{
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,272000),false);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,128000),false);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,512000),true);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,1000000),true);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,MAX_BUDGET),true);
++ assert.equal(hasLongPriceRisk(undefined,1050000,MAX_BUDGET),false);
++ const other={...dynamicCost,tiers:[{...dynamicCost.tiers[0],inputTokensAbove:500000},{...dynamicCost.tiers[0],inputTokensAbove:800000}]};
++ assert.equal(budgetPriceTiers(other,1050000,512000).length,1);
++ assert.equal(budgetPriceTiers(other,1050000,1000000).length,2);
++ assert.equal(crossedPriceTiers(other,500000).length,0);
++ assert.equal(crossedPriceTiers(other,500001).length,1);
++});import * as display from "./context-budget.ts";
++test("meter uses selected nominal budget, not the physical model window",()=>{
++ assert.equal(display.budgetDisplaySize(1050000,272000),272000);
++ assert.equal(display.budgetDisplaySize(1050000,512000),512000);
++ assert.equal(display.budgetDisplaySize(1050000,1000000),1000000);
++ assert.equal(display.budgetDisplaySize(1050000,MAX_BUDGET),1050000);
++ assert.equal(display.budgetDisplaySize(128000,MAX_BUDGET),128000);
++ assert.equal(display.budgetDisplaySize(1050000,"custom"),1050000);
++});
++test("long model settings select distinct actual compaction thresholds",()=>{
++ for(const [preset,target] of [[128000,128000],[272000,222848],[512000,512000],[1000000,889232],[MAX_BUDGET,922000]] as const){
++  const settings=changeBudget(null,longKey,1050000,preset);
++  const policy=settings?.modelOverrides?.[longKey]??longDefaultSettings([longKey]).modelOverrides?.[longKey];
++  assert.equal(1050000-policy.reserveTokens-policy.backgroundTokens,target);
++  assert.equal(readBudget(settings,longKey,1050000),preset);
++ }
++});
