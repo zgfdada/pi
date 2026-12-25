@@ -30,10 +30,10 @@ export function createJobs({root,worker,base,spawnChild=spawn,validate,allowed})
  async function status(id,waitSeconds=0){
   if(!Number.isInteger(waitSeconds)||waitSeconds<0||waitSeconds>12)return fail('wait_seconds must be 0–12');
   try{const deadline=Date.now()+waitSeconds*1000;let state=await read(root,id);while(!terminal.has(state.status)&&Date.now()<deadline){await sleep(Math.min(400,Math.max(1,deadline-Date.now())));state=await read(root,id)}return render(state)}catch{return fail('Job not found or status could not be read. Do not automatically retry.')}}
- async function enqueue(tool,args){
+ async function enqueue(tool,args,workingDirectory){
   if(!allowed.has(tool))return fail('Tool cannot be queued');
   try{validate(tool,args)}catch(e){return fail(e.message||'Invalid job arguments')}
-  const id=randomUUID(),state={id,tool,args,created_ms:Date.now(),status:'queued'};
+  const id=randomUUID(),state={id,tool,args,...(workingDirectory?{workingDirectory}:{}),created_ms:Date.now(),status:'queued'};
   try{await write(root,id,state,true);
    const child=spawnChild(process.execPath,[worker,root,id,base],{windowsHide:true,detached:true,stdio:'ignore'});
    child.on('error',async()=>{try{const now=await read(root,id);if(now.status==='queued')await write(root,id,{id,tool,created_ms:state.created_ms,status:'failed',result:fail('Could not start local job worker; no API retry')})}catch{}});
@@ -59,7 +59,7 @@ export async function workerMain(root,id,run){
  try{
   if(await cancelled(root,id))controller.abort();
   await write(root,id,{...meta,status:'running',pid:process.pid});
-  const r=controller.signal.aborted?fail('Cancelled before request'):await run(state.tool,state.args,controller.signal);
+  const r=controller.signal.aborted?fail('Cancelled before request'):await run(state.tool,state.args,controller.signal,state.workingDirectory);
   await write(root,id,{...meta,status:controller.signal.aborted?'cancelled':r.isError?'failed':'completed',finished_ms:Date.now(),result:r})
  }catch{try{await write(root,id,{...meta,status:'failed',finished_ms:Date.now(),result:fail('Local worker failed; upstream may have received request. No automatic retry.')})}catch{}}
  finally{clearInterval(interval);try{await fs.unlink(await cancellation(root,id))}catch{};await handle.close().catch(()=>{});await fs.unlink(lock).catch(()=>{})}

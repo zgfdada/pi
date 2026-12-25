@@ -66,3 +66,18 @@ test('job cancellation before worker begins never calls paid API',async()=>{
  await workerMain(root,id,async()=>{started++;return {isError:false,content:[],structuredContent:{}}});
  assert.equal((await jobs.status(id)).structuredContent.status,'cancelled');assert.equal(started,0)
 });
+
+test('trusted workspace scope saves generated media and JSON directly under download',async()=>{
+ const work=path.join(base,'session work');await fs.mkdir(work);
+ const other=path.join(base,'other session');await fs.mkdir(other);
+ const g=await run('generate_image',{prompt:'mock'},undefined,work);assert.equal(g.isError,false,JSON.stringify(g));assert.equal(path.dirname(g.structuredContent.file),path.join(work,'download'));
+ const speech=await run('text_to_speech',{input:'test'},undefined,work);assert.equal(speech.isError,false,JSON.stringify(speech));assert.equal(path.dirname(speech.structuredContent.file),path.join(work,'download'));
+ const embedding=await run('embed',{input:'test'},undefined,other);assert.equal(embedding.isError,false,JSON.stringify(embedding));assert.equal(path.dirname(embedding.structuredContent.file),path.join(other,'download'));
+ const edited=await run('edit_image',{prompt:'edit',image_path:g.structuredContent.file},undefined,work);assert.equal(edited.isError,false,JSON.stringify(edited));assert.equal(path.dirname(edited.structuredContent.file),path.join(work,'download'));
+ const refused=await run('edit_image',{prompt:'edit',image_path:g.structuredContent.file},undefined,other);assert.equal(refused.isError,true);
+ const spoof=await run('generate_image',{prompt:'mock',__pi_artifact_directory:other},undefined,work);assert.equal(spoof.isError,true);
+});
+test('invalid directory alias is rejected before any paid operation',async()=>{
+ const work=path.join(base,'alias destination');const other=path.join(base,'outside');await fs.mkdir(work);await fs.mkdir(other);await fs.symlink(other,path.join(work,'download'),'junction');const before=calls.length;
+ const result=await run('generate_image',{prompt:'mock'},undefined,work);assert.equal(result.isError,true);assert.equal(calls.length,before);
+});

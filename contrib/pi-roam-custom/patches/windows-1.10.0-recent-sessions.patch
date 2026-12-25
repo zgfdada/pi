@@ -1,0 +1,280 @@
+--- a/apps/roam/plugins/coding/contract.ts
++++ b/apps/roam/plugins/coding/contract.ts
+@@ -10,6 +10,7 @@
+ export { messages } from "./messages.ts";
+ /** The coding app's and the project view's tokens (made in `plugin.ts`, beside the maker). */
+ export { CodingApp, ProjectView } from "./plugin.ts";
++export { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
+ 
+ /** A project's make input (see `Project`). */
+ export const ProjectInput = obj({
+--- a/apps/roam/plugins/coding/server.ts
++++ b/apps/roam/plugins/coding/server.ts
+@@ -4,12 +4,13 @@
+ import { defineFacet } from "@earendil-works/pi-roam/v1";
+ import { serveMarks, serveSelections } from "@earendil-works/pi-roam/v1/server";
+ import { Pinned, PinnedSessions } from "./pins.ts";
++import { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
+ import { serveProject } from "./project.ts";
+ import { serveStarter } from "./starter.ts";
+ 
+ export default defineFacet((host) => {
+ 	serveProject(host);
+-	serveMarks(host, [Pinned]);
+-	serveSelections(host, [PinnedSessions]);
++	serveMarks(host, [Pinned, OpenedAt]);
++	serveSelections(host, [PinnedSessions, RecentlyActiveSessions, RecentlyOpenedSessions]);
+ 	serveStarter(host);
+ });
+--- a/apps/roam/plugins/coding/session-frame.tsx
++++ b/apps/roam/plugins/coding/session-frame.tsx
+@@ -85,6 +85,7 @@
+ import { sessionSettingsPart } from "./session-settings.tsx";
+ import { SessionThings, useSessionThings } from "./session-things.tsx";
+ import { useShownThings } from "./shown-things.ts";
++import { useSessionOpened } from "./use-session-opened.ts";
+ 
+ /** Where the frame is drawn: in the coding app, or placed by another app, which gives it its header. */
+ const FramePlace = createContext<"app" | "placed">("app");
+@@ -158,6 +159,7 @@
+ 	const placed = useContext(FramePlace) === "placed";
+ 	const frameState = (content: ReactNode) => (placed ? content : <BelowTitleRow>{content}</BelowTitleRow>);
+ 	const failure = held.kind === "failed" ? held.error : agent?.kind === "failed" ? agent.error : undefined;
++	useSessionOpened(session, held.kind === "ready" && main !== undefined && agent === undefined && areaRoute !== undefined);
+ 	return (
+ 		<>
+ 			<MainConversationOf onTold={setTold} session={session} />
+--- a/apps/roam/plugins/home/first-run.tsx
++++ b/apps/roam/plugins/home/first-run.tsx
+@@ -51,6 +51,7 @@
+ import { EASE_IN_OUT, EASE_OUT, M, reducedMotion, rise, settled, sink } from "./motion.ts";
+ import { ProviderChoice, type SignedIn } from "./provider-choice.tsx";
+ import { RadiusRows } from "./radius-rows.tsx";
++import { RecentSessions } from "./recent-sessions.tsx";
+ import { type Steps, stopped, useScript } from "./script.ts";
+ import { type Link, LinkWire, MapWires } from "./wires.tsx";
+ 
+@@ -467,6 +468,7 @@
+ 				/>
+ 				{narrow || returning ? null : <LinkWire act={view.act} link={view.link} stageRef={parts.stage} />}
+ 			</div>
++			{returning ? <RecentSessions pi={pi} /> : null}
+ 		</div>
+ 	);
+ }
+--- a/apps/roam/plugins/home/messages.ts
++++ b/apps/roam/plugins/home/messages.ts
+@@ -10,6 +10,13 @@
+ export const messages = homePlugin.messages({
+ 	en: {
+ 		app: "Home",
++    recentSessionsTitle:"Recent sessions",
++    allSessions:"All sessions",
++    unnamedSession:"Untitled session",
++    recentLoading:"Loading recent sessions…",
++    recentUnavailable:"Recent sessions are unavailable.",
++    recentEmpty:"No recent sessions yet. Open Coding to start one.",
++    recentPartial:"Some recent sessions could not be loaded.",
+ 		taglineCraft: "Craft anything,",
+ 		taglineWith: "with anyone,",
+ 		taglineWhere: "anywhere",
+--- a/apps/roam/plugins/translations/catalogs/zh-Hans/home.ts
++++ b/apps/roam/plugins/translations/catalogs/zh-Hans/home.ts
+@@ -7,6 +7,13 @@
+ 	namespace: "pi.home",
+ 	locale: "zh-Hans",
+ 	messages: {
++    recentSessionsTitle:"最近会话",
++    allSessions:"全部会话",
++    unnamedSession:"未命名会话",
++    recentLoading:"正在加载最近会话…",
++    recentUnavailable:"暂时无法加载最近会话。",
++    recentEmpty:"暂无最近会话，打开编程开始新会话。",
++    recentPartial:"部分最近会话暂时无法加载。",
+ 		app: "主页",
+ 		taglineCraft: "随心创造",
+ 		taglineWith: "与任何人，",
+--- /dev/null
++++ b/apps/roam/plugins/coding/recent-sessions.ts
+@@ -0,0 +1,11 @@
++import {type EpochMs,int,NO_TIME} from "@earendil-works/pi-roam/v1";
++import {SessionWorkspace} from "@earendil-works/pi-roam/v1/sessions";
++import {codingPlugin} from "./plugin.ts";
++/** A person's own session-opening time, separate from the answer's read mark and shared activity. */
++export const OpenedAt=codingPlugin.mark("opened-at",int<EpochMs>({min:0}),NO_TIME,{rises:true});
++export const RecentlyActiveSessions=codingPlugin.selection("recent-active-sessions",{
++  kinds:[SessionWorkspace],depth:"below",sort:[{by:"touchedAt",dir:"desc"}]
++});
++export const RecentlyOpenedSessions=codingPlugin.selection("recent-opened-sessions",{
++  kinds:[SessionWorkspace],depth:"below",sort:[{by:"mark",mark:OpenedAt.name,dir:"desc"},{by:"touchedAt",dir:"desc"}]
++});
+--- /dev/null
++++ b/apps/roam/plugins/coding/use-session-opened.ts
+@@ -0,0 +1,18 @@
++import {type SessionId,epochNow,MyMarks} from "@earendil-works/pi-roam/v1";
++import {PageConnection,useAction,useHeld,useMe,useRegistry} from "@earendil-works/pi-roam/v1/web";
++import {useEffect,useMemo} from "react";
++import {OpenedAt} from "./recent-sessions.ts";
++/** Capture only an authorized session opened by the current person. No global session activity mutation. */
++export function useSessionOpened(session:SessionId,ready:boolean){
++  const me=useMe();
++  const hold=useHeld(MyMarks,ready&&me?.kind==="person"?{}:undefined,[] as const);
++  const marks=hold.kind==="ready"?hold.held:undefined;
++  const {overlap}=useAction(marks);
++  const connection=useRegistry(PageConnection);
++  const connected=connection===undefined||connection==="connected";
++  const openedAt=useMemo(()=>epochNow(),[session]);
++  useEffect(()=>{
++    if(!connected||!ready||!marks)return;
++    void overlap(ctx=>marks.plain.set({workspace:session,row:session,mark:OpenedAt.name,value:openedAt},ctx));
++  },[connected,ready,marks,session,openedAt,overlap]);
++}
+--- /dev/null
++++ b/apps/roam/plugins/home/recent-rank.test.ts
+@@ -0,0 +1,22 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {rankRecent,recentAt} from "./recent-rank.ts";
++const key="pi.coding.opened-at";
++const row=(id:string,touchedAt:number,openedAt?:number)=>({row:id,name:id,touchedAt,marks:{[key]:openedAt}});
++test("recent open and actual use are both chronological, independent of list source",()=>{
++  const results=rankRecent([row("used",400),row("old",100)],[row("viewed",50,500),row("used",400,300)],key,10);
++  assert.deepEqual(results.map(r=>r.row),["viewed","used","old"]);
++  assert.equal(recentAt(results[0],key),500);
++});
++test("duplicate rows never duplicate display and newer timestamps win",()=>{
++  const results=rankRecent([row("x",100,200)],[row("x",100,300)],key,10);
++  assert.equal(results.length,1); assert.equal(recentAt(results[0],key),300);
++});
++test("limits the display and handles absent or malformed open marker",()=>{
++  const rows=[row("a",30),row("b",20,Number.NaN),row("c",10,0)];
++  assert.deepEqual(rankRecent(rows,[],key,2).map(r=>r.row),["a","b"]);
++  assert.deepEqual(rankRecent([],[],key,10),[]);
++});
++test("ties are deterministic and input is not mutated",()=>{
++  const a=[row("b",100),row("a",100)]; assert.deepEqual(rankRecent(a,[],key,10).map(r=>r.row),["a","b"]); assert.equal(a[0].row,"b");
++});
+--- /dev/null
++++ b/apps/roam/plugins/home/recent-rank.ts
+@@ -0,0 +1,12 @@
++/** Both source lists are the server's authorized, unarchived Selection projections. */
++type RecentRow={readonly row:string;readonly touchedAt:number;readonly marks:Readonly<Record<string,unknown>>};
++function valid(at:unknown):number {return typeof at==="number"&&Number.isFinite(at)&&at>0?at:0;}
++export function recentAt(row:RecentRow,mark:string):number {return Math.max(valid(row.touchedAt),valid(row.marks[mark]));}
++export function rankRecent<T extends RecentRow>(active:readonly T[],opened:readonly T[],mark:string,limit:number):T[]{
++  const unique=new Map<string,T>();
++  for(const row of [...active,...opened]){
++    const before=unique.get(row.row);
++    if(before===undefined||recentAt(row,mark)>recentAt(before,mark))unique.set(row.row,row);
++  }
++  return [...unique.values()].sort((a,b)=>recentAt(b,mark)-recentAt(a,mark)||(a.row<b.row?-1:a.row>b.row?1:0)).slice(0,limit);
++}
+--- /dev/null
++++ b/apps/roam/plugins/home/recent-sessions.module.css
+@@ -0,0 +1,57 @@
++.section {
++  inline-size: min(100%, 48rem);
++  margin-inline: auto;
++  min-inline-size: 0;
++  color: var(--semantic-color-text-primary);
++}
++.header {
++  display:flex;
++  align-items:baseline;
++  justify-content:space-between;
++  gap:1rem;
++  margin-block-end:.65rem;
++}
++.header h2 {
++  font: var(--semantic-typography-ui-primary);
++  font-weight:600;
++  margin:0;
++}
++.all {
++  color:var(--semantic-color-text-secondary);
++  font:var(--semantic-typography-ui-secondary);
++  text-decoration:none;
++  white-space:nowrap;
++}
++.all:hover{text-decoration:underline;}
++.list {
++  list-style:none;
++  margin:0;
++  padding:0;
++  border:1px solid var(--semantic-color-border-default,#8884);
++  border-radius:var(--semantic-dimension-radius-medium,8px);
++  overflow:hidden;
++}
++.list li+li{border-block-start:1px solid var(--semantic-color-border-default,#8883);}
++.row {
++  display:flex;
++  align-items:center;
++  gap:1rem;
++  justify-content:space-between;
++  min-block-size:2.6rem;
++  padding:.55rem .85rem;
++  box-sizing:border-box;
++  text-decoration:none;
++  color:inherit;
++  font:var(--semantic-typography-ui-secondary);
++}
++.row:hover{background:var(--semantic-color-background-fill-ghost-neutral-hover,#8882);}
++.row:focus-visible{outline:2px solid var(--semantic-color-focus-ring,#4581b7);outline-offset:-2px;}
++.name {min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
++.end{display:flex;align-items:center;gap:.7rem;flex:none;color:var(--semantic-color-text-secondary);}
++.time{font:var(--semantic-typography-ui-tertiary);font-variant-numeric:tabular-nums;}
++.arrow{font-size:1.15rem;line-height:1;}
++.empty,.note{font:var(--semantic-typography-ui-secondary);color:var(--semantic-color-text-secondary);margin:.7rem 0;}
++@media(width < 48rem){
++ .row{padding-inline:.65rem;}
++ .end{gap:.4rem;}
++}
+--- /dev/null
++++ b/apps/roam/plugins/home/recent-sessions.tsx
+@@ -0,0 +1,46 @@
++import {type EpochMs,type WorkspaceId} from "@earendil-works/pi-roam/v1";
++import {CodingApp} from "@earendil-works/pi-roam/v1/coding";
++import {OpenedAt,RecentlyActiveSessions,RecentlyOpenedSessions} from "../coding/recent-sessions.ts";
++import {useLinks,useMessages,useSelection} from "@earendil-works/pi-roam/v1/web";
++import {TimeAgo} from "@earendil-works/pi-roam/v1/web/sessions";
++import {messages} from "./messages.ts";
++import {rankRecent,recentAt} from "./recent-rank.ts";
++import styles from "./recent-sessions.module.css";
++
++const LIMIT=10;
++/** Home's returning view: two permission-filtered selections, merged by max(activity, personal open-time). */
++export function RecentSessions({pi}:{readonly pi:WorkspaceId}){
++  const active=useSelection(RecentlyActiveSessions,{workspace:pi});
++  const opened=useSelection(RecentlyOpenedSessions,{workspace:pi});
++  const links=useLinks();
++  const {t,locale}=useMessages(messages);
++  const loading=active.kind==="loading"||opened.kind==="loading";
++  const failed=active.kind==="failed"||active.kind==="unavailable"||opened.kind==="failed"||opened.kind==="unavailable";
++  // A page is normally 50 per selection; top ten of max(a,b) must be in either respective top ten.
++  const rows=rankRecent(active.kind==="ready"?active.rows:[],opened.kind==="ready"?opened.rows:[],OpenedAt.name,LIMIT);
++  return (
++    <section className={styles.section} aria-labelledby="home-recent-title" data-home-recent-sessions="">
++      <header className={styles.header}>
++        <h2 id="home-recent-title">{t("recentSessionsTitle")}</h2>
++        <a className={styles.all} href={links.href({kind:"workspace",workspace:pi},{kind:"app",app:CodingApp})}>{t("allSessions")}</a>
++      </header>
++      {rows.length ? (
++        <ul className={styles.list}>
++          {rows.map(row=>{
++            const at=recentAt(row,OpenedAt.name) as EpochMs;
++            return <li key={row.row}>
++              <a className={styles.row} data-home-session={row.row} href={links.href({kind:"workspace",workspace:row.row},{kind:"app",app:CodingApp})}>
++                <span className={styles.name} title={row.name||t("unnamedSession")}>{row.name||t("unnamedSession")}</span>
++                <span className={styles.end}>
++                  <TimeAgo at={at} className={styles.time} title={at?new Date(at).toLocaleString(locale):undefined}/>
++                  <span aria-hidden="true" className={styles.arrow}>›</span>
++                </span>
++              </a>
++            </li>;
++          })}
++        </ul>
++      ) : <p className={styles.empty} role="status">{loading?t("recentLoading"):failed?t("recentUnavailable"):t("recentEmpty")}</p>}
++      {failed&&rows.length?<p className={styles.note} role="status">{t("recentPartial")}</p>:null}
++    </section>
++  );
++}
