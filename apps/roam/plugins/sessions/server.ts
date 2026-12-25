@@ -19,9 +19,11 @@ import { serveSessionWorkspace } from "./session.ts";
 import { serveSessionAccess } from "./session-access.ts";
 import { serveStartPass } from "./start-pass.ts";
 import { serveStore } from "./store.ts";
+import { serveNativeFolderDialog } from "./native-folder-server.ts";
 
 export default defineFacet((host, self) => {
 	serveStore(host);
+	serveNativeFolderDialog(host);
 	serveAgentThing(host);
 	serveSessionWorkspace(host);
 	serveDefaults(host);

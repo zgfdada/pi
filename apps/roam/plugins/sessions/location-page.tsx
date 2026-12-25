@@ -53,6 +53,7 @@ import {
 	type PlainAccess,
 	useAction,
 	useHeld,
+	useMe,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import {
@@ -70,6 +71,8 @@ import { continuedQuery, type LocationAsk, locationAsk, spokenFolder } from "./l
 import { type Home, useChoiceText, useHome, useThisDevice } from "./location-words.tsx";
 import { messages } from "./messages.ts";
 import { RecentFolders } from "./own.ts";
+import { NativeFolderDialog } from "./native-folder-contract.ts";
+import { useNearestDefaults } from "./nearest-defaults.ts";
 
 /**
  * A location as the page reads it: where it is used, and a folder (`takes: "folder"`: whether `null` is This device's
@@ -335,6 +338,9 @@ function Folders({
 	const query = useCommandMenuQuery();
 	const input = useCommandMenuInput();
 	const { workspace, value } = holder;
+	const inheritedDefaults=useNearestDefaults(workspace);
+	const inheritedLocation=inheritedDefaults.kind==="ready" && inheritedDefaults.defaults?.location?.kind==="folder"
+		? inheritedDefaults.defaults.location.location : undefined;
 	const home = useHome(workspace, machine.machine);
 	const homeFolder = home.kind === "known" ? home.home : undefined;
 	const recentHold = useHeld(RecentFolders, { machine: machine.machine }, FOLDERS);
@@ -346,6 +352,12 @@ function Folders({
 	const refused =
 		filesHold.kind === "failed" ? filesHold.error : filesHold.kind === "unavailable" ? filesHold.why : undefined;
 	const action = useAction(filesHold.kind === "ready" ? filesHold.held : undefined);
+	const me = useMe();
+	const localWindows = me?.kind === "person" && me.owner && machine.machine === device &&
+		/Windows/i.test(navigator.userAgent) && ["127.0.0.1","localhost","[::1]"].includes(window.location.hostname);
+	const native = useHeld(NativeFolderDialog, localWindows ? {} : undefined, []);
+	const nativeHeld = native.kind === "ready" ? native.held : undefined;
+	const nativeAction = useAction(nativeHeld);
 	const at = machine.machine;
 	const [widened, setWidened] = useState(false);
 	const scope = widened ? undefined : baseOf(at, value, listed, home);
@@ -442,6 +454,9 @@ function Folders({
 	);
 	// Browse… lists the subfolders of the folder the location is in on this machine, else of its home.
 	const browsed = value !== null && value.machine === at ? value.folder : homeFolder;
+	// A new project has not chosen its folder yet; browse from the actual nearest default rather than the profile root.
+	const nativeInitial = value?.machine===at ? value.folder : listed?.machine===at ? listed.folder :
+		inheritedLocation?.machine===at ? inheritedLocation.folder : homeFolder;
 	const { scratch } = holder;
 	return (
 		<CommandGroup title={title}>
@@ -491,6 +506,14 @@ function Folders({
 					title={said(folder)}
 				/>
 			))}
+			{ask.kind === "empty" && localWindows && nativeHeld !== undefined && files !== undefined && access?.kind === "use" ? (
+				<CommandItem icon={FolderOpenIcon} title="Windows 文件夹选择器…" hint="浏览或新建文件夹" disabled={value===null && inheritedDefaults.kind==="loading"} onPick={async () => {
+					const selected=await nativeAction.overlap(ctx=>nativeHeld.plain.choose({initial:nativeInitial??""},ctx));
+					if(selected.kind!=="done") return selected;
+					if(selected.value.folder==="") return;
+					return use(selected.value.folder)();
+				}} />
+			) : null}
 			{ask.kind === "empty" && browsed !== undefined ? (
 				<CommandItem icon={FolderOpenIcon} onContinue={goInto(browsed)} title={t("browse")} />
 			) : null}
