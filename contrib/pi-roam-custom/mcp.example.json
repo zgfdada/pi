@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hermes_special": {
+      "command": "C:/path/to/node.exe",
+      "args": ["C:/path/to/pi-roam-custom/special-adapter/adapter.mjs", "--revision=1.2.0"],
+      "cwd": "C:/path/to/pi-roam-custom/special-adapter"
+    }
+  }
+}

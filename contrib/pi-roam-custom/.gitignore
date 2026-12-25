@@ -1,0 +1,11 @@
+inputs/
+outputs/
+jobs/
+verification/
+node_modules/
+*.tmp
+.env
+*.dpapi
+*.sqlite*
+models.json
+mcp.json

@@ -1,0 +1,1 @@
+{"name":"zt.hermes-voice","version":"0.2.0","title":"Hermes 实时语音","description":"Owner-only realtime microphone conversation via the existing local Hermes credential.","requires":["pi.transcript","pi.sign-in","pi.sessions","pi.harness"]}
