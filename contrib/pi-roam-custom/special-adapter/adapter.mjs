@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import {createJobs} from './jobs.mjs';
+import {ffmpegExecutable,renderVideos} from './video-compose.mjs';
 
 const HOME_DIR=path.dirname(fileURLToPath(import.meta.url));
 const API='https://api.openai.com/v1';
@@ -23,6 +24,8 @@ const MODEL={
 const DEFAULT={image:MODEL.image[0],speech:MODEL.speech[0],transcription:MODEL.transcription[0],decision:MODEL.decision[0],embedding:MODEL.embedding[0],moderation:MODEL.moderation[0],audio:MODEL.audio[0],understanding:MODEL.understanding[0]};
 const voices=['alloy','ash','ballad','coral','echo','fable','nova','onyx','sage','shimmer','verse','marin','cedar'];
 const imgMimes={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'};
+const visualMimes={...imgMimes,'.mp4':'video/mp4'};
+const compositionAudioMimes={'.wav':'audio/wav','.mp3':'audio/mpeg','.m4a':'audio/mp4','.flac':'audio/flac','.ogg':'audio/ogg'};
 const audioMimes={'.wav':'audio/wav','.mp3':'audio/mpeg','.mp4':'audio/mp4','.m4a':'audio/mp4','.mpeg':'audio/mpeg','.mpga':'audio/mpeg','.flac':'audio/flac','.ogg':'audio/ogg','.webm':'audio/webm'};
 const str=(description,more={})=>({type:'string',description,...more});
 const choice=(values,description)=>str(description,{enum:values});
@@ -36,6 +39,8 @@ export const TOOLS=[
  {name:'generate_image',description:'Generate one image through official OpenAI Images API. Paid; only call when the owner requests image generation. Saves a new PNG directly to the current session working folder/download; optional image content preview.',inputSchema:schema(commonImage,['prompt'])},
  {name:'edit_image',description:'Edit one explicitly supplied PNG/JPEG/WebP image via Images API. Paid; only call when the owner requests editing. Restricts file input to adapter inputs or outputs; saves a new PNG, never overwrites original.',inputSchema:schema({...commonImage,image_path:fileInput,mask_path:fileInput},['prompt','image_path'])},
  {name:'text_to_speech',description:'Produce AI-generated spoken audio from user-provided text (not singing/music); default current Realtime model; legacy speech endpoint available explicitly. Saves a WAV file, no microphone access. Paid, only on request.',inputSchema:schema({model:model('speech'),input:text('Text to read aloud',4000),voice:choice(voices,'Voice, default alloy')},['input'])},
+ {name:'compose_video',description:'Actually render two MP4 files locally: a silent video and the same video combined with an existing speech/audio file. Accepts an existing image (gentle zoom, NOT generative human motion) or MP4 clip; automatically loops visual to the audio length. No API billing; saves both files to the current session download folder. Use this instead of opening a visible terminal or just describing a storyboard.',inputSchema:schema({visual_path:fileInput,audio_path:fileInput},['visual_path','audio_path'])},
+ {name:'create_narrated_video',description:'Complete the requested deliverables in ONE durable job: synthesize spoken narration (paid once), render a silent MP4 and a narrated MP4 from the supplied image or video, and return all three actual files. For an image the video is a local gentle zoom, not an AI-generated moving person or lip-sync. When owner requests audio + matching silent and narrated video, choose this directly; write the narration yourself if the owner leaves wording to you, without asking again. If narration already exists use compose_video instead. If video rendering fails, preserve and return the generated WAV; do not re-synthesize it.',inputSchema:schema({visual_path:fileInput,input:text('Narration to speak; compose it yourself when the user asks for an artifact without supplying a script',4000),model:model('speech'),voice:choice(voices,'Voice, default alloy')},['visual_path','input'])},
  {name:'transcribe_audio',description:'Transcribe an explicitly supplied prerecorded speech file using OpenAI audio transcription. Paid, no microphone access. Only input files under adapter inputs or outputs.',inputSchema:schema({model:model('transcription'),audio_path:fileInput,language:str('Optional ISO 639-1 language e.g. zh/en',{pattern:'^[a-z]{2}$'})},['audio_path'])},
  {name:'classify',description:'OpenAI Decisions API: evaluate synthetic or user-provided text/JSON, optional authorized image. Ask predicate, choice or score questions. Returns typed answer and usage.',inputSchema:schema({model:model('decision'),input:text('Text or serialized JSON to evaluate'),image_path:fileInput,question:text('Question/instructions',2000),type:choice(['predicate','choice','score'],'Question type; default predicate'),choices:{type:'array',items:text('Choice label',100),minItems:2,maxItems:10},levels:{type:'array',items:text('Ordered score rubric',200),minItems:2,maxItems:10}},['input','question'])},
  {name:'embed',description:'Embed user-provided text using official embeddings API. Saves full vector JSON; returns path, dimensions, usage, optionally a small vector inline.',inputSchema:schema({model:model('embedding'),input:text('Text to embed',16000),dimensions:{type:'integer',minimum:1,maximum:3072},inline:{type:'boolean',description:'Return full vector inline only if <= 256 dimensions; default false'}},['input'])},
@@ -140,10 +145,23 @@ export function realtimeTts(input,model,voice,{keyProvider=extractKey,WebSocket=
 }
 function result(value,extra=[]){return {content:[{type:'text',text:JSON.stringify(value)},...extra],structuredContent:value,isError:false}}
 function failure(e){const message=e instanceof AdapterError?e.message:'Local adapter error (details withheld; no secret or input recorded)';return {content:[{type:'text',text:message}],structuredContent:{error:message},isError:true}}
-export function createAdapter({base=HOME_DIR,http=apiTransport(),tts=realtimeTts}={}){
+export function createAdapter({base=HOME_DIR,http=apiTransport(),tts=realtimeTts,video=renderVideos,videoBinary=ffmpegExecutable}={}){
  return async function run(name,a={},signal,workingDirectory){
   try{checkArgs(name,a);
    const artifactFolder=workingDirectory?await resolveArtifactFolder(workingDirectory):undefined;
+   async function synthesizeSpeech(input,m,voice){
+    let data,request_id,usage;
+    if(m.startsWith('gpt-realtime'))({data,request_id,usage}=await tts(input,m,voice,{signal}));
+    else({data,request_id}=await http('/audio/speech',{model:m,input,voice,response_format:'wav'},{binary:true,signal,timeout:70000}));
+    if(!wavOK(data))bad('API did not return a WAV file');
+    return {data,request_id,usage};
+   }
+   async function compose(visual,audio,bin){
+    const rendered=await video({visual,audio,bin,signal});
+    const silent=await save(base,'silent-video','.mp4',rendered.silent,artifactFolder);
+    const combined=await save(base,'narrated-video','.mp4',rendered.combined,artifactFolder);
+    return {silent_video:silent,narrated_video:combined,mode:rendered.mode,disclosure:rendered.mode==='local-image-motion'?'Local image-to-video with gentle camera motion. Not an AI-generated moving person or lip-sync.':'Local video and audio composition.'};
+   }
    switch(name){
     case 'list_models': {
      const {data,request_id}=await http('/models',undefined,{signal,timeout:20000});
@@ -159,10 +177,22 @@ export function createAdapter({base=HOME_DIR,http=apiTransport(),tts=realtimeTts
     }
     case 'text_to_speech': {
      const m=actualModel('speech',a.model),input=requiredText(a.input,'input',4000),voice=enumVal(a.voice,voices,'alloy');
-     let data,request_id,usage;
-     if(m.startsWith('gpt-realtime'))({data,request_id,usage}=await tts(input,m,voice,{signal}));
-     else{({data,request_id}=await http('/audio/speech',{model:m,input,voice,response_format:'wav'},{binary:true,signal,timeout:70000}))}
-     if(!wavOK(data))bad('API did not return a WAV file');return result({...await save(base,'speech','.wav',data,artifactFolder),model:m,voice,disclosure:'AI-generated speech, not a human recording.',usage,request_id});
+     const {data,request_id,usage}=await synthesizeSpeech(input,m,voice);
+     return result({...await save(base,'speech','.wav',data,artifactFolder),model:m,voice,disclosure:'AI-generated speech, not a human recording.',usage,request_id});
+    }
+    case 'compose_video':{
+     let bin;try{bin=await videoBinary()}catch{bad('Local video renderer unavailable; install/configure FFmpeg.')}
+     const visual=await inputFile(base,a.visual_path,visualMimes,24*1024*1024,artifactFolder),audio=await inputFile(base,a.audio_path,compositionAudioMimes,24*1024*1024,artifactFolder);
+     try{return result(await compose(visual,audio,bin))}catch{bad('Local video render failed; original input files were retained. No paid API was called.')}
+    }
+    case 'create_narrated_video':{
+     let bin;try{bin=await videoBinary()}catch{bad('Local video renderer unavailable; no paid speech call was made.')}
+     const visual=await inputFile(base,a.visual_path,visualMimes,24*1024*1024,artifactFolder);
+     const m=actualModel('speech',a.model),input=requiredText(a.input,'input',4000),voice=enumVal(a.voice,voices,'alloy');
+     const {data,request_id,usage}=await synthesizeSpeech(input,m,voice);
+     const speech=await save(base,'speech','.wav',data,artifactFolder);
+     try{return result({audio:speech,...await compose(visual,{data,name:'speech.wav'},bin),model:m,voice,usage,request_id})}
+     catch{return {isError:true,content:[{type:'text',text:JSON.stringify({error:'Speech succeeded, local video failed. Use compose_video with the existing WAV; do not regenerate speech.',audio:speech})}],structuredContent:{error:'Speech succeeded, local video failed.',audio:speech,model:m,voice,usage,request_id}}}
     }
     case 'transcribe_audio':{
      const m=actualModel('transcription',a.model),f=await inputFile(base,a.audio_path,audioMimes,undefined,artifactFolder);
@@ -210,7 +240,7 @@ export async function stdio(run=createAdapter()){
   if(m.id===undefined)return;
   const respond=(result)=>write({jsonrpc:'2.0',id:m.id,result});
   const reject=(code,message)=>write({jsonrpc:'2.0',id:m.id,error:{code,message}});
-  if(m.method==='initialize'){respond({protocolVersion:m.params?.protocolVersion??'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'hermes-openai-special',version:'1.3.0'},instructions:'User-authorized paid tools for image/Audio/Decisions/embedding only; require explicit user task, never call at idle, no automatic retry. Generated files saved in the current working folder/download; inputs restricted to adapter inputs/outputs and this conversation download. Return generated files as clickable Markdown file paths, never raw long paths. Do not request or expose credentials.'});return}
+  if(m.method==='initialize'){respond({protocolVersion:m.params?.protocolVersion??'2025-06-18',capabilities:{tools:{listChanged:false}},serverInfo:{name:'hermes-openai-special',version:'1.4.0'},instructions:'Carry out explicit artifact requests, not merely explain or draft. For an image + narration + silent and voiced MP4, use create_narrated_video (local motion only, not generative human motion) or compose_video with existing audio. Write requested narration yourself if content is delegated. Poll job_status until completed/failed and never repeat paid jobs blindly. Return every actual output markdown_link; if incomplete, state specifically what failed. Paid tools only for explicitly requested deliverables; never call at idle. Files saved to current working folder/download; allowed inputs are adapter inputs/outputs and conversation download. Never expose credentials.'});return}
   if(m.method==='ping'){respond({});return}
   if(m.method==='tools/list'){respond({tools:MCP_TOOLS});return}
   if(m.method==='tools/call'){const controller=new AbortController();pending.set(m.id,controller);(async()=>{const name=m.params?.name,a=m.params?.arguments??{};if(name==='job_status')return jobs.status(a.job_id,a.wait_seconds??0);if(name==='cancel_job')return jobs.cancel(a.job_id);if(JOB_NAMES.has(name)){const {__pi_artifact_directory:workingDirectory,...args}=a;if(typeof workingDirectory!=='string')return failure(new AdapterError('Choose a Pi Roam working folder; trusted output scope missing.'));return jobs.enqueue(name,args,workingDirectory);}return run(name,a,controller.signal)})().then(respond,()=>respond(failure(new AdapterError('Unexpected adapter failure')))).finally(()=>pending.delete(m.id));return}

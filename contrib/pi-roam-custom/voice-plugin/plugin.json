@@ -1,6 +1,6 @@
 {
   "name": "zt.hermes-voice",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "title": "Hermes 实时语音",
   "description": "Owner-only microphone input and optional spoken replies in the current Pi Agent session.",
   "requires": [

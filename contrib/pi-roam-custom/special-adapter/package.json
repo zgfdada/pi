@@ -1,6 +1,6 @@
 {
   "name": "pi-roam-openai-special-adapter",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Optional stdio MCP adapter for specialized OpenAI model capabilities in Pi Roam",
@@ -11,6 +11,6 @@
     "ws": "8.23.1"
   },
   "scripts": {
-    "test": "node --test adapter.test.mjs credential.test.mjs"
+    "test": "node --test adapter.test.mjs credential.test.mjs video-compose.test.mjs"
   }
 }

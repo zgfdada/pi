@@ -9,3 +9,4 @@ node_modules/
 *.sqlite*
 models.json
 mcp.json
+**/local-deps/

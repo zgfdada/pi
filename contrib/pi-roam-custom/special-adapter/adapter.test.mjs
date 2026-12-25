@@ -81,3 +81,25 @@ test('invalid directory alias is rejected before any paid operation',async()=>{
  const work=path.join(base,'alias destination');const other=path.join(base,'outside');await fs.mkdir(work);await fs.mkdir(other);await fs.symlink(other,path.join(work,'download'),'junction');const before=calls.length;
  const result=await run('generate_image',{prompt:'mock'},undefined,work);assert.equal(result.isError,true);assert.equal(calls.length,before);
 });
+test('narrated-video workflow creates three scoped artifacts with a single speech call',async()=>{
+ const work=path.join(base,'narrated test'); await fs.mkdir(work);
+ let speechCalls=0,videoCalls=0;
+ const mockVideo=async({visual,audio,bin})=>{videoCalls++;assert.equal(bin,'mock-ffmpeg');assert.equal(visual.name,'source.png');assert.deepEqual(audio.data,wav);return {silent:Buffer.from('silent MP4'),combined:Buffer.from('narrated MP4'),mode:'local-image-motion'}};
+ const local=createAdapter({base,http,tts:async()=>{speechCalls++;return {data:wav,request_id:'mock'}},video:mockVideo,videoBinary:async()=>'mock-ffmpeg'});
+ const result=await local('create_narrated_video',{visual_path:'source.png',input:'test narration'},undefined,work);
+ assert.equal(result.isError,false,JSON.stringify(result));assert.equal(speechCalls,1);assert.equal(videoCalls,1);
+ for(const key of ['audio','silent_video','narrated_video']){const f=result.structuredContent[key];assert.equal(path.dirname(f.file),path.join(work,'download'));assert.equal((await fs.stat(f.file)).size,f.bytes);assert.match(f.markdown_link,/file:/)}
+ assert.match(result.structuredContent.disclosure,/Not an AI-generated/);
+ const follow=await local('compose_video',{visual_path:'source.png',audio_path:result.structuredContent.audio.file},undefined,work);
+ assert.equal(follow.isError,false);assert.equal(speechCalls,1);assert.equal(videoCalls,2);
+});
+test('failed local video preserves the WAV and never repeats speech; missing encoder bills nothing',async()=>{
+ const work=path.join(base,'partial test');await fs.mkdir(work);
+ let speechCalls=0;
+ const tts=async()=>{speechCalls++;return {data:wav}};
+ const missing=createAdapter({base,http,tts,videoBinary:async()=>{throw Error('missing')}});
+ assert.equal((await missing('create_narrated_video',{visual_path:'source.png',input:'test'},undefined,work)).isError,true);assert.equal(speechCalls,0);
+ const partial=createAdapter({base,http,tts,videoBinary:async()=>'mock',video:async()=>{throw Error('failure')}});
+ const r=await partial('create_narrated_video',{visual_path:'source.png',input:'test'},undefined,work);
+ assert.equal(r.isError,true);assert.equal(speechCalls,1);assert.deepEqual(await fs.readFile(r.structuredContent.audio.file),wav);
+});

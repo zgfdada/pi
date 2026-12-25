@@ -2,6 +2,26 @@ import path from "node:path";
 import {spawnSync} from "node:child_process";
 const ROOT="https://api.openai.com/v1/realtime/calls";
 const ID=/^rtc_[A-Za-z0-9_-]{1,200}$/;
+// ASR is a separate model from the realtime read-aloud connection. Put language
+// and vocabulary hints in its own transcription settings, not the voice model instructions.
+export function makeRealtimeSession(){
+ return {
+  type:"realtime",model:"gpt-realtime-2.1-mini",
+  instructions:"You are a speech transcription and rendering connection for Pi. Never answer independently. Only transcribe microphone input and render a supplied final Pi Agent answer when explicitly requested. Do not sing or call tools.",
+  output_modalities:["audio"],
+  audio:{input:{
+   noise_reduction:{type:"near_field"},
+   transcription:{
+    model:"gpt-transcribe",languages:["zh","en"],
+    prompt:"中国大陆普通话日常对话，使用简体中文，可能夹杂英文产品名、技术术语、数字及文件名。口语有停顿、重复、自我修正。忠实保留实际说出的词语、名称、数字和否定，不补写未说出口的内容；只添加自然标点，不翻译或润色。",
+    // These are optional recognition hints, not required transcript output.
+    keywords:["Pi Roam","Hermes","MCP","API","GPT","Windows","NAS","Agent","会话","工作目录","上下文","口播稿","生成物","纯音频","纯视频","音视频合成","实时转写","自动发送","语音朗读","文件资源管理器"]
+   },
+   // Longer clauses and more pre-roll avoid cutting off soft syllables and short Mandarin pauses.
+   turn_detection:{type:"server_vad",threshold:0.45,prefix_padding_ms:500,silence_duration_ms:1200,create_response:false,interrupt_response:false}
+  },output:{voice:"alloy"}}
+ };
+}
 export function localKey(){
  const configured=process.env.OPENAI_API_KEY?.trim(); if(configured){if(!/^sk-[A-Za-z0-9_-]+$/.test(configured))throw Error("Invalid OPENAI_API_KEY");return configured;}
  const windows=process.env.SystemRoot??"C:\\Windows", secret=process.env.PI_ROAM_OPENAI_DPAPI_FILE??path.join(process.env.LOCALAPPDATA??"","Pi","credentials","hermes-openai.dpapi");
@@ -34,7 +54,7 @@ export function createVoiceService({keyProvider=localKey,fetcher=fetch,maxMs=10*
   try{
    const data=new FormData();
    data.set("sdp",sdp);
-   data.set("session",JSON.stringify({type:"realtime",model:"gpt-realtime-2.1-mini",instructions:"You are a speech transcription and rendering connection for Pi. Never answer independently. Only transcribe microphone input and render a supplied final Pi Agent answer when explicitly requested. Do not sing or call tools.",output_modalities:["audio"],audio:{input:{noise_reduction:{type:"near_field"},transcription:{model:"gpt-transcribe"},turn_detection:{type:"server_vad",threshold:0.5,prefix_padding_ms:300,silence_duration_ms:650,create_response:false,interrupt_response:false}},output:{voice:"alloy"}}}));
+   data.set("session",JSON.stringify(makeRealtimeSession()));
    const res=await request(ROOT,data,signal);
    const location=res.headers.get("location")??"", callId=location.split("/").at(-1);
    if(!ID.test(callId))throw Error("Realtime response missing call identifier");

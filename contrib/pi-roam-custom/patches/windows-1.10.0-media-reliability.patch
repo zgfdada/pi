@@ -1,0 +1,214 @@
+diff --git a/plugins/mcp/worker.ts b/plugins/mcp/worker.ts
+--- a/plugins/mcp/worker.ts
++++ b/plugins/mcp/worker.ts
+@@ -110,7 +110,7 @@
+ 		// Ready once the file servers at the conversations' locations started and connected or failed once, at most 1 s
+ 		// for the connects: a server slow to start gives its tools at a later request (`FileServers.ready`).
+ 		const namespaces = [...servers.flatMap(pendingNamespace), ...fromFiles.pending];
+-		const artifactPrompt=servers.some(({held})=>String(held.thing)===SPECIAL_SERVER_ID)?[{key:"generated_artifacts",render:()=>"Save standalone generated deliverables (images, audio, video, documents, reports and exported files) in the current conversation's working folder/download; create that folder as needed. Do not put normal project source code or configuration changes in download. Hermes generation tools automatically save there. In your final answer link each created file by its file name using a local Markdown link or its exact path in a code span; Pi renders the file's name and media preview. Never invent file paths."}]:[];
++		const artifactPrompt=servers.some(({held})=>String(held.thing)===SPECIAL_SERVER_ID)?[{key:"generated_artifacts",render:()=>"When the user asks to make/generate/create an artifact, do the work using the appropriate available tools, not just offer a plan, draft, script, or next steps. Infer reasonable creative defaults and write the narration yourself if asked to make media without supplied wording. Complete every requested output; if an artifact is impossible, finish the rest and report the precise blocker, never claim a script is a video. For audio and matching silent/voiced video: use Hermes create_narrated_video with an available image/clip; use compose_video if audio already exists. This creates local camera motion or video composition, not AI-generated realistic human movement; disclose that distinction. Once a durable job is queued/running, call job_status until a terminal state; never resubmit a paid job blindly. Use the background script tools for ordinary commands; do not pop open interactive terminals for routine tasks. Save standalone deliverables (images, audio, video, documents, reports and exports) to the current conversation working folder/download; keep project sources/config in their normal locations. Hermes tools save there automatically. Return actual output file links exactly as markdown_link from tool results (including audio, silent video and narrated video), or the exact local path as a code span for Pi media previews. Verify all files exist before reporting completion. Never invent paths or expose credentials."}]:[];
+         return { tools, namespaces, prompt:artifactPrompt, again, ready: (context) => files.ready(context) };
+ 	});
+ 	// The kinds' own tools: the server's (make, read, configure, reconnect, ask_sign_in) beside its servers' tools, the
+diff --git a/plugins/mcp/artifact-routing.ts b/plugins/mcp/artifact-routing.ts
+--- a/plugins/mcp/artifact-routing.ts
++++ b/plugins/mcp/artifact-routing.ts
+@@ -2,7 +2,7 @@
+ import { createHash } from 'node:crypto';
+ export const LOCAL_DEVICE_ID='__PI_LOCAL_DEVICE_ID__';
+ export const SPECIAL_SERVER_ID='__HERMES_SPECIAL_SERVER_ID__';
+-export const SCOPED_TOOLS=new Set(['generate_image','edit_image','text_to_speech','transcribe_audio','embed','audio_chat','classify','moderate','analyze_audio']);
++export const SCOPED_TOOLS=new Set(['generate_image','edit_image','text_to_speech','compose_video','create_narrated_video','transcribe_audio','embed','audio_chat','classify','moderate','analyze_audio']);
+ export function scopedDirectory(location:{machine:string;folder:string}|undefined,localId:string,home:string,scratch:string,conversation:string):string {
+  if(!location||location.machine!==localId||!win32.isAbsolute(location.folder)||location.folder.startsWith('\\\\'))throw Error('Choose a local Windows working folder before using this generation tool.');
+  const folder=win32.resolve(location.folder);
+diff --git a/plugins/files/artifact-policy.ts b/plugins/files/artifact-policy.ts
+--- a/plugins/files/artifact-policy.ts
++++ b/plugins/files/artifact-policy.ts
+@@ -19,3 +19,45 @@
+  if(value.length>4096||!(/^[A-Za-z]:[\\/]|^\/(?!\/)/.test(value))||/[\x00-\x1f"'`<>*?|;$]/.test(value)||!(/\.[\p{L}\p{N}]{1,14}$/u.test(value)))return undefined;
+  return value;
+ }
++
++// Elanor correctly disallows file: as browser navigation and would otherwise drop its
++// target before AnswerLink can handle it. Keep local artifact destinations as an inert,
++// private renderer marker, never an actual browser navigation or resource address.
++const ARTIFACT_LINK_PREFIX = '/__pi_local_artifact__/';
++function validArtifactPath(path:string):boolean {
++ if(!path || path.length>4096 || path.trim()!==path || /[\x00-\x1f"'`<>*?|;$#]/.test(path))return false;
++ if(/^[\\/]{2}/.test(path) || path.startsWith(ARTIFACT_LINK_PREFIX))return false;
++ if(path.replace(/^[A-Za-z]:[\\/]/,'').includes(':'))return false;
++ if(path.startsWith('~') && !/^~[\\/]/.test(path))return false;
++ return /\.[\p{L}\p{N}]{1,14}$/u.test(path);
++}
++/** Local media paths, including a percent-encoded local file URL; never a remote URL or UNC share. */
++export function localArtifactPath(raw:string):string|undefined {
++ if(!raw || raw.length>16384 || /[\x00-\x1f]/.test(raw))return undefined;
++ let path:string;
++ try {
++  if(/^file:\/\//i.test(raw)){
++   const url=new URL(raw);
++   if(url.protocol!=='file:' || (url.host && url.host!=='localhost') || url.username || url.password || url.search || url.hash)return undefined;
++   path=decodeURIComponent(url.pathname).replace(/^\/(?=[A-Za-z]:[\\/])/,'');
++  }else{
++   if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw))return undefined;
++   path=decodeURIComponent(raw);
++   const name=artifactName(path);
++   if(!name || !artifactKind(name))return undefined;
++  }
++ }catch{return undefined;}
++ return validArtifactPath(path)?path:undefined;
++}
++export function artifactLinkMarker(raw:string):string|undefined {
++ const path=localArtifactPath(raw);
++ return path===undefined?undefined:ARTIFACT_LINK_PREFIX+encodeURIComponent(path);
++}
++/** Decode only the renderer marker, revalidate the path, and return no actual href. */
++export function artifactLinkPath(href:string):string|undefined {
++ if(!href.startsWith(ARTIFACT_LINK_PREFIX))return undefined;
++ try {
++  const path=decodeURIComponent(href.slice(ARTIFACT_LINK_PREFIX.length));
++  return validArtifactPath(path)?path:undefined;
++ }catch{return undefined;}
++}
+diff --git a/plugins/transcript/answer-markdown.tsx b/plugins/transcript/answer-markdown.tsx
+--- a/plugins/transcript/answer-markdown.tsx
++++ b/plugins/transcript/answer-markdown.tsx
+@@ -11,12 +11,13 @@
+ 	type MarkdownFileReferenceProps,
+ 	type MarkdownHeadingProps,
+ 	type MarkdownInlineCodeProps,
++	type MarkdownImageProps,
+ 	type MarkdownLinkProps,
+ 	type MarkdownMentionProps,
+ 	markdownComponents,
+ 	useMarkdownBlockOpen,
+ } from "@earendil-works/elanor-markdown/react";
+-import { explicitArtifactPath } from "../files/artifact-policy.ts";
++import { artifactLinkMarker, artifactLinkPath, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
+ import { Heading, InlineCode } from "@earendil-works/elanor-react";
+ import { useLinkHref } from "@earendil-works/pi-roam/v1/web";
+ import {
+@@ -74,9 +75,10 @@
+ 
+ type LinkHref = (path: string) => string;
+ 
+-function addressOf(_url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
+-	// Only a web or mail address links; a `file:` link stays its words (an answer's paths are its code spans').
+-	return address === null ? null : linked(address, href);
++function addressOf(url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
++	// Never navigate to file:; keep its local target through Elanor's parser for the permission-checked chip.
++	const artifact=artifactLinkMarker(url);
++	return artifact ?? (address === null ? null : linked(address, href));
+ }
+ 
+ // A framing host takes the path and query, not the fragment. Without a link base, keep the original address.
+@@ -107,12 +109,26 @@
+ 	const words = <InLinkWords value={true}>{props.children}</InLinkWords>;
+ 	const mentions=use(KnownMentionsContext);
+ 	const written=useAsWritten();
+-	const path=props.target.kind === "local" ? (pathOf(props.target.raw)??explicitArtifactPath(props.target.raw)) : undefined;
++	const marked=props.target.kind === "web" ? artifactLinkPath(props.target.href) : undefined;
++	const path=marked ?? (props.target.kind === "local" ? (pathOf(props.target.raw)??explicitArtifactPath(props.target.raw)??localArtifactPath(props.target.raw)) : undefined);
+ 	if(path&&mentions&&!written)return <PathChip path={path} label={path} written={words} where={mentions.where}/>;
++	// The private marker is not a real route. Do not let it become a link, including while streaming.
++	if(marked)return words;
+ 	return props.target.kind === "web" ? <ElanorLink {...props}>{words}</ElanorLink> : words;
+ }
+ 
+ const ElanorLink = markdownComponents.link;
++const ElanorImage = imageLinks.image;
++
++/** A local Markdown image is the same permission-checked artifact as a file link. */
++function AnswerImage(props: MarkdownImageProps) {
++	const mentions=use(KnownMentionsContext);
++	const written=useAsWritten();
++	const path=artifactLinkPath(props.src);
++	if(!path)return <ElanorImage {...props}/>;
++	if(!mentions||written||props.inLink)return props.alt;
++	return <PathChip path={path} label={path} written={props.alt} where={mentions.where}/>;
++}
+ 
+ function AnswerCode({ code }: MarkdownInlineCodeProps) {
+ 	const mentions = use(KnownMentionsContext);
+@@ -242,6 +258,7 @@
+ /** What the answer draws differently from Elanor's defaults; a constant, so no block draws again for it. */
+ const COMPONENTS: Partial<MarkdownComponents> = {
+ 	...imageLinks,
++	image: AnswerImage,
+ 	heading: AnswerHeading,
+ 	paragraph: withChips(markdownComponents.paragraph),
+ 	listItem: withChips(markdownComponents.listItem),
+diff --git a/plugins/transcript/answer-chips.tsx b/plugins/transcript/answer-chips.tsx
+--- a/plugins/transcript/answer-chips.tsx
++++ b/plugins/transcript/answer-chips.tsx
+@@ -4,7 +4,7 @@
+ 
+ import { ArtifactCard } from "./artifact-card.tsx";
+ import { FileMention } from "../files/file-mention.ts";
+-import { artifactName, explicitArtifactPath } from "../files/artifact-policy.ts";
++import { artifactName, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
+ import { InlineCode } from "@earendil-works/elanor-react";
+ import type { MentionWhere } from "@earendil-works/pi-roam/v1/mentions";
+ import { createContext, type ReactNode, use } from "react";
+@@ -33,7 +33,7 @@
+ /** Code span `code`: a known mention's chip, a path through its type, else the code as written. */
+ export function codeOf(code: string, mentions: AnswerMentions): ReactNode {
+ 	const written = <InlineCode>{code}</InlineCode>;
+-	const explicit = explicitArtifactPath(code);
++	const explicit = explicitArtifactPath(code) ?? localArtifactPath(code);
+ 	const found = codeMention(code, mentions.labels) ?? (explicit ? {kind:"path" as const,path:explicit,label:explicit}:undefined);
+ 	if (found === undefined) return written;
+ 	if (found.kind === "mention") return <KnownChip known={found.known} where={mentions.where} />;
+diff --git a/plugins/transcript/artifact-link.test.ts b/plugins/transcript/artifact-link.test.ts
+new file mode 100644
+--- /dev/null
++++ b/plugins/transcript/artifact-link.test.ts
+@@ -0,0 +1,25 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parse } from '@earendil-works/elanor-markdown/core';
++import * as p from '../files/artifact-policy.ts';
++const options={urlTransform:(url:string,_kind: 'link'|'image', address:string|null)=>p.artifactLinkMarker?.(url)??address};
++function node(markdown:string){const block:any=parse(markdown, options)[0];return block.children[0];}
++function path(markdown:string){const n=node(markdown);assert.ok(n.type==='link'||n.type==='image',`expected retained target, got ${n.type}`);return p.artifactLinkPath?.(n.type==='link'?n.target.href:n.src);}
++test('artifact file URI is retained by real Markdown parser; percent-encoded Chinese and spaces resolve',()=>{
++ assert.equal(path('[Listen](file:///C:/work/%E6%B5%8B%E8%AF%95%20folder/download/speech.wav)'), 'C:/work/测试 folder/download/speech.wav');
++});
++test('relative audio/video, Windows path, POSIX path, image syntax stay inline candidates',()=>{
++ for(const [input,expected] of [
++ ['[Listen](download/audio.wav)','download/audio.wav'],
++ ['[Watch](<download/video preview.mp4>)','download/video preview.mp4'],
++ ['[Watch](C:/work/video.mp4)','C:/work/video.mp4'],
++ ['[Watch](/work/video.webm)','/work/video.webm'],
++ ['![Photo](file:///C:/work/photo.png)','C:/work/photo.png'],
++ ['[Document](file:///C:/work/report.pdf)','C:/work/report.pdf'],
++ ['[File](file://localhost/C:/work/speech.wav)','C:/work/speech.wav'],
++ ]) assert.equal(path(input!),expected);
++});
++test('web URLs and unsafe schemes or remote shares cannot become local artifact links',()=>{
++ for(const url of ['https://elsewhere.test/music.wav','javascript:alert(1)','data:audio/wav;base64,abc','file://otherhost/C:/clip.wav','//host/audio.wav','file://localhost//host/audio.wav','file:///C:/a.wav?x=1','file:///C:/a.wav#fragment','file:///C:/a%00.wav'])assert.equal(p.artifactLinkMarker?.(url),undefined);
++ const n:any=node('[External](https://elsewhere.test/music.wav)');assert.equal(n.target.href,'https://elsewhere.test/music.wav');
++});
+diff --git a/plugins/transcript/artifact-card.tsx b/plugins/transcript/artifact-card.tsx
+--- a/plugins/transcript/artifact-card.tsx
++++ b/plugins/transcript/artifact-card.tsx
+@@ -49,7 +49,7 @@
+    if(directory)side.open(FilesPane,{spot:found});else side.open(FilePane,found,{pending:true});
+   }catch{setMessage(reveal?'无法调用 Windows 资源管理器，请重试。':'无法打开文件，请重试。')}
+  }
+- return <span data-artifact-card="" className={styles.card} title="左键打开或播放；右键在 Windows 资源管理器中定位" onContextMenuCapture={e=>{e.preventDefault();e.stopPropagation();void open(true)}}>
++ return <span data-artifact-card="" className={[styles.card,kind==="audio"?styles.audioCard:kind==="video"?styles.videoCard:undefined].filter(Boolean).join(" ")} title="左键打开或播放；右键在 Windows 资源管理器中定位" onContextMenuCapture={e=>{e.preventDefault();e.stopPropagation();void open(true)}}>
+   {kind&&url&&!previewFailed?<span className={styles.preview} data-artifact-preview={kind}>
+    {kind==='image'?<button className={styles.picture} type="button" aria-label="查看原图" onClick={()=>void open()}><img src={url} alt={name} loading="lazy" onError={()=>setPreviewFailed(true)}/></button>:kind==='audio'?<audio aria-label={name} controls preload="metadata" src={url} onError={()=>setPreviewFailed(true)}/>:<video aria-label={name} controls playsInline preload="metadata" src={url} onError={()=>setPreviewFailed(true)}/>}
+   </span>:ambiguous?fallback:<button type="button" className={styles.document} aria-label={`打开 ${name}`} onClick={()=>void open()}><span aria-hidden="true">▤</span><span>{name}{kind&&!url&&!previewFailed?<small> · 加载预览…</small>:previewFailed?<small> · 预览不可用</small>:null}</span></button>}
+diff --git a/plugins/transcript/artifact-card.module.css b/plugins/transcript/artifact-card.module.css
+--- a/plugins/transcript/artifact-card.module.css
++++ b/plugins/transcript/artifact-card.module.css
+@@ -1,3 +1,5 @@
+ .card{display:flex;flex-direction:column;align-items:flex-start;max-width:100%;width:fit-content;gap:4px;position:relative;margin:8px 0;min-width:0}
+-.preview{display:block;width:min(420px,100%);max-width:100%}.preview audio{width:min(360px,100%);height:44px}.preview video{width:100%;max-height:300px;background:#141414;border-radius:8px;display:block}.picture{background:transparent;border:0;padding:0;cursor:zoom-in;display:block;max-width:100%}.picture img{max-width:100%;max-height:320px;object-fit:contain;display:block;border-radius:8px;border:1px solid var(--semantic-color-border-default,#8884)}
++.preview{display:block;width:min(420px,100%);max-width:100%}.preview audio{display:block;width:100%;height:44px}.preview video{width:100%;max-height:300px;background:#141414;border-radius:8px;display:block}.picture{background:transparent;border:0;padding:0;cursor:zoom-in;display:block;max-width:100%}.picture img{max-width:100%;max-height:320px;object-fit:contain;display:block;border-radius:8px;border:1px solid var(--semantic-color-border-default,#8884)}
+ .document{display:flex;align-items:center;gap:10px;border:1px solid var(--semantic-color-border-default,#8884);border-radius:8px;padding:12px 16px;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;overflow-wrap:anywhere;max-width:100%}.document:hover{background:#8881}.document small{opacity:.65}.hint{font-size:.82em;opacity:.76;overflow-wrap:anywhere}
++
++.audioCard{width:360px;max-width:100%}.videoCard{width:420px;max-width:100%}

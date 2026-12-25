@@ -44,3 +44,19 @@ test("API failure produces no automatic retry or credential in error",async()=>{
  await assert.rejects(s.start(offer),/^Error: Realtime HTTP 401$/);
  assert.equal(n,1);
 });
+test("Mandarin dictation uses separate ASR language and domain context without inventing spoken words",async()=>{
+ const {service,requests}=harness();const r=await service.start(offer);
+ const audio=JSON.parse(requests[0].options.body.get("session")).audio.input;
+ assert.equal(audio.transcription.model,"gpt-transcribe");
+ assert.deepEqual(audio.transcription.languages,["zh","en"]);
+ assert.equal("language" in audio.transcription,false);
+ assert.match(audio.transcription.prompt,/普通话/);
+ assert.match(audio.transcription.prompt,/简体中文/);
+ assert.match(audio.transcription.prompt,/不补写/);
+ for(const term of ["Pi Roam","Hermes","MCP","口播稿","纯音频","纯视频","音视频合成"])assert.ok(audio.transcription.keywords.includes(term));
+ assert.ok(audio.turn_detection.silence_duration_ms>=1000);
+ assert.ok(audio.turn_detection.prefix_padding_ms>=400);
+ assert.equal(audio.turn_detection.create_response,false);
+ assert.equal(audio.turn_detection.interrupt_response,false);
+ await service.stop(r.callId);
+});
