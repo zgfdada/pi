@@ -9,11 +9,12 @@ import {resolveTurn,speechEvent,targetMatches} from "./agent-turn.mjs";
 import styles from "./voice.module.css";
 import {makeHandoff} from "./session-handoff.mjs";
 import {makeSilenceGate} from "./silence-gate.mjs";
+import {audioInputs,micConstraints,readMicStats} from "./mic-input.mjs";
 const VoiceStartContext=namedContext<((ctx:Context,created:(session:SessionId)=>void)=>Promise<void>)|undefined>(plugin("zt.hermes-voice").id("start-context"),undefined);
 const handoff=makeHandoff();
 export default defineFacet((_host,self)=>composerPart(self,{slot:"controls",part:"zt.hermes-voice.mic",component:VoiceButton}));
 type Pending={baseline:number;person:string;text:string;requestId:string};
-type Active={pc:RTCPeerConnection;stream?:MediaStream;dc?:RTCDataChannel;callId?:string;closed:boolean;timer?:number;connectTimer?:number;turnTimer?:number;endRemote?:(id:string)=>Promise<void>;boundTarget?:{session:string;conversation:string};boundPerson?:string;muted:boolean;processing:boolean;seen:Set<string>;pending?:Pending;speechId?:string;responseId?:string;readAloud:boolean;gate:ReturnType<typeof makeSilenceGate>;silenceTimer?:number;transcriptTimer?:number;lastDraft:string};
+type Active={pc:RTCPeerConnection;stream?:MediaStream;dc?:RTCDataChannel;callId?:string;closed:boolean;timer?:number;connectTimer?:number;turnTimer?:number;endRemote?:(id:string)=>Promise<void>;boundTarget?:{session:string;conversation:string};boundPerson?:string;muted:boolean;processing:boolean;seen:Set<string>;pending?:Pending;speechId?:string;responseId?:string;readAloud:boolean;gate:ReturnType<typeof makeSilenceGate>;silenceTimer?:number;transcriptTimer?:number;lastDraft:string;meterTimer?:number;meterBusy?:boolean;meterBytes?:number;meterLastEnergy?:number;meterLastDuration?:number};
 const textOf=(parts:any)=>typeof parts==="string"?parts:Array.isArray(parts)?parts.filter(p=>p?.type==="text").map(p=>p.text).join("\n\n"):"";
 function normalized(view:any){
  return (Array.isArray(view?.entries)?view.entries:[]).flatMap((e:any)=>{
@@ -45,6 +46,23 @@ function VoiceButton({where,voiceDraft}:ComposerButtonProps){
  latest.current={view,feed,feedAction,person:me?.kind==="person"?me.person:undefined,target,voiceDraft};
  const active=useRef<Active|undefined>(undefined), audio=useRef<HTMLAudioElement|null>(null);
  const [phase,setPhase]=useState("idle"),[muted,setMuted]=useState(false),[status,setStatus]=useState(""),[incoming,setIncoming]=useState(false),[turn,setTurn]=useState("idle");
+ const [inputId,setInputId]=useState(()=>{try{return localStorage.getItem("zt.hermes-voice.input-device")??"default"}catch{return "default"}});
+ const [inputs,setInputs]=useState<{id:string;label:string}[]>([{id:"default",label:"系统默认麦克风"}]);
+ const [inputMenu,setInputMenu]=useState(false),[inputLabel,setInputLabel]=useState(""),[level,setLevel]=useState<number|undefined>(),[sending,setSending]=useState(false);
+ const [raw,setRaw]=useState(()=>{try{return localStorage.getItem("zt.hermes-voice.raw-input")==="true"}catch{return false}});
+ async function refreshInputs(){try{const devices=await navigator.mediaDevices.enumerateDevices();const next=audioInputs(devices);setInputs(next);return next}catch{return inputs}}
+ useEffect(()=>{if(!owner||!navigator.mediaDevices)return;void refreshInputs();const changed=()=>void refreshInputs();navigator.mediaDevices.addEventListener("devicechange",changed);return()=>navigator.mediaDevices.removeEventListener("devicechange",changed)},[owner]);
+ function selectInput(value:string){setInputId(value);try{localStorage.setItem("zt.hermes-voice.input-device",value)}catch{}}
+ function selectRaw(value:boolean){setRaw(value);try{localStorage.setItem("zt.hermes-voice.raw-input",String(value))}catch{}}
+ async function pollInput(a:Active){
+  if(a.closed||a.meterBusy)return;a.meterBusy=true;
+  try{const stats=readMicStats(await a.pc.getStats(),{bytes:a.meterBytes,energy:a.meterLastEnergy,duration:a.meterLastDuration});
+   if(a.closed||active.current!==a)return;
+   a.meterBytes=stats.bytes;a.meterLastEnergy=stats.energy;a.meterLastDuration=stats.duration;
+   setLevel(a.muted||a.processing?0:stats.level);setSending(stats.sending);
+  }catch{}finally{a.meterBusy=false}
+ }
+
  function mic(a:Active){for(const t of a.stream?.getAudioTracks()??[])t.enabled=!a.muted&&!a.processing&&!a.closed;}
  function releaseTurn(a:Active,message:string){
   clearTimeout(a.turnTimer);clearTimeout(a.silenceTimer);clearTimeout(a.transcriptTimer);a.gate.reset();a.lastDraft=latest.current.voiceDraft?.read().text??"";a.pending=undefined;a.responseId=undefined;a.speechId=undefined;a.processing=false;mic(a);setTurn("listening");setStatus(message);
@@ -52,6 +70,7 @@ function VoiceButton({where,voiceDraft}:ComposerButtonProps){
  function teardown(a:Active){
   if(a.closed)return;a.closed=true;
   clearTimeout(a.timer);clearTimeout(a.connectTimer);clearTimeout(a.turnTimer);clearTimeout(a.silenceTimer);clearTimeout(a.transcriptTimer);a.gate.reset();
+  clearInterval(a.meterTimer);setLevel(undefined);setSending(false);setInputLabel("");
   a.pending=undefined;a.processing=false;a.stream?.getTracks().forEach(t=>t.stop());
   if(a.callId&&a.endRemote){const close=()=>a.pc.close();void a.endRemote(a.callId).finally(close);window.setTimeout(close,6000);}else a.pc.close();
   if(audio.current)audio.current.srcObject=null;
@@ -142,8 +161,16 @@ function VoiceButton({where,voiceDraft}:ComposerButtonProps){
     if(e.type==="error"){end("语音服务异常；已释放麦克风，Pi 会话保留。");}
   };
   try{
-   const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
-   if(a.closed){stream.getTracks().forEach(t=>t.stop());return;}a.stream=stream;for(const t of stream.getAudioTracks())pc.addTrack(t,stream);
+   const available=await refreshInputs();
+   const selected=available.find(i=>i.id===inputId);
+   if(inputId!=="default"&&!selected)throw Error("所选麦克风已不可用，请在麦克风旁的菜单中重新选择。");
+   const stream=await navigator.mediaDevices.getUserMedia({audio:micConstraints(inputId,raw,selected?.label),video:false});
+   if(a.closed){stream.getTracks().forEach(t=>t.stop());return;}a.stream=stream;
+   const track=stream.getAudioTracks()[0];if(!track)throw Error("浏览器未获得音频输入");
+   setInputLabel(track.label||selected?.label||"系统默认麦克风");void refreshInputs();
+   for(const t of stream.getAudioTracks())pc.addTrack(t,stream);
+   a.meterTimer=window.setInterval(()=>void pollInput(a),250);
+
    const offer=await pc.createOffer();await pc.setLocalDescription(offer);if(a.closed)return;
    setStatus("正在连接 OpenAI 实时语音…");
    const r=await action.run(ctx=>held.plain.start({sdp:pc.localDescription?.sdp??offer.sdp??""},ctx));
@@ -183,6 +210,19 @@ function VoiceButton({where,voiceDraft}:ComposerButtonProps){
      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></svg>
      {running&&<span className={styles.indicator} aria-hidden="true"/>}
    </button>
+   <button type="button" className={styles.deviceTrigger} aria-label="录音设备设置" title="录音设备设置" aria-expanded={inputMenu} onClick={()=>{setInputMenu(!inputMenu);void refreshInputs()}}>⌄</button>
+   {inputMenu&&<div className={styles.deviceMenu} role="group" aria-label="录音设备设置">
+    <label>录音设备<select aria-label="录音设备" value={inputId} disabled={running} onChange={e=>selectInput(e.target.value)}>
+     {!inputs.some(i=>i.id===inputId)&&<option value={inputId}>上次设备（当前未连接）</option>}
+     {inputs.map(i=><option key={i.id} value={i.id}>{i.label}</option>)}
+    </select></label>
+    <label className={styles.rawLabel}><input type="checkbox" checked={raw} disabled={running} onChange={e=>selectRaw(e.target.checked)}/>原始音频（不做浏览器降噪/增益）</label>
+    <small>{running?"先停止语音再切换录音设备。":"CrossDesk 请选择 CABLE Output；虚拟设备自动使用原始音频。"}</small>
+    <button className={styles.menuClose} type="button" onClick={()=>setInputMenu(false)}>关闭</button>
+   </div>}
+   {running&&inputLabel&&<span className={styles.inputMeter} data-testid="hermes-input-meter" data-level={level??""} data-sending={sending} title={"录音设备："+inputLabel+" · 输入音量："+(level===undefined?"等待":Math.round(level*100)+"%")+" · "+(sending?"有音频数据发送":"等待音频发送")}>
+    <span className={styles.deviceName}>{inputLabel}</span><meter aria-label="麦克风输入音量" min={0} max={1} value={level??0}/><span>{level===undefined?"…":Math.round(level*100)+"%"}</span>
+   </span>}
    <span className={styles.status} data-testid="hermes-voice-status" role="status" title={status}>{status}</span>
    <audio className={styles.audio} ref={audio} autoPlay playsInline/>
  </div>;

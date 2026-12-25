@@ -9,3 +9,9 @@
 .status{color:inherit;opacity:.8;font-size:11px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .status:empty{display:none}
 .audio{display:none}
+
+.root{position:relative}
+.deviceTrigger{padding:2px 3px;border:0;background:transparent;color:inherit;opacity:.65;cursor:pointer;font-size:12px}
+.deviceMenu{position:absolute;bottom:calc(100% + 8px);right:0;display:grid;gap:8px;width:280px;max-width:85vw;padding:12px;background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:8px;box-shadow:0 6px 24px #0002;z-index:100;font-size:12px}
+.deviceMenu label{display:grid;gap:4px}.deviceMenu select{max-width:100%;padding:5px;font:inherit}.deviceMenu .rawLabel{display:flex;align-items:center;gap:5px}.deviceMenu small{opacity:.7}.menuClose{justify-self:end;padding:4px 10px}
+.inputMeter{display:inline-flex;gap:4px;align-items:center;font-size:10px;max-width:155px;min-width:0;white-space:nowrap}.deviceName{max-width:70px;overflow:hidden;text-overflow:ellipsis}.inputMeter meter{width:35px;height:7px;flex:none}
