@@ -11,7 +11,7 @@
 
 ## 本地接入
 
-1. 使用官方 Windows Pi Roam 安装包。确认 pi-roam status、pi-roam config check，备份配置及源文件。Windows 原生选择器是内置 sessions 源码补丁：见本分支对 apps/roam/plugins/sessions/ 的四文件改动。仅当旧源文件与基准一致时才同步这四个文件到安装包的同名路径，并执行 pi-roam apply。如果源码不同，先根据差异重新适配、隔离测试，再部署，不能直接覆盖整个目录。
+1. 使用官方 Windows Pi Roam 安装包。确认 pi-roam status、pi-roam config check，备份配置及源文件。Windows 原生选择器是内置 sessions 源码补丁：见本分支对 apps/roam/plugins/sessions/ 的四文件改动。仅当旧源文件与基准一致时才同步这四个文件到安装包的同名路径，并执行 pi-roam apply；内置模块的新远程契约可能需要在确认无活跃 worker 后执行 pi-roam restart，再刷新浏览器验证实际入口（本地实测 apply 返回成功但直到 restart 后入口才出现）。如果源码不同，先根据差异重新适配、隔离测试，再部署，不能直接覆盖整个目录。
 2. 保留现有模型和 MCP 配置，按 models.example.json 和 mcp.example.json 合并所需项，替换路径部分。不要提交实际配置。设置进程环境 OPENAI_API_KEY（官方配置格式为 $OPENAI_API_KEY）；Windows DPAPI 老部署也可使用 PI_ROAM_OPENAI_DPAPI_FILE 指明当前 Windows 用户加密的密钥文件，原部署默认本地 Pi credentials/hermes-openai.dpapi。不要把明文 key 写进仓库、启动参数或日志。
 3. 将 voice-plugin/ 放入 Pi 自己的 plugins 目录，确保 Pi 能解析官方插件 API。默认 Pi 可使用 pi-roam paths 找到路径，运行 pi-roam apply；在无活跃会话时按需要重启。
 4. 将 special-adapter/ 放在自己的工作目录，优先使用 Pi bundled Node 和 ws；使用独立 Node 时在适配器目录运行 npm install --ignore-scripts。合并 MCP 示例后 pi-roam config check。普通聊天不经过该 MCP，付费生成工具只在用户实际需要时调用。
