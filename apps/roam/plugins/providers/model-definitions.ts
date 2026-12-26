@@ -15,7 +15,7 @@ export function modelInfo(model: Model<Api>): ModelInfo {
 		reasoning,
 		thinkingLevels: getSupportedThinkingLevels(model),
 		contextWindow,
-		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite },
+		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, ...(cost.tiers === undefined ? {} : { tiers: cost.tiers.map(tier=>({ inputTokensAbove: tier.inputTokensAbove, input: tier.input, output: tier.output, cacheRead: tier.cacheRead, cacheWrite: tier.cacheWrite })) }) },
 	};
 }
 

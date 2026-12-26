@@ -2,6 +2,15 @@
 
 此分支基于 earendil-works/pi 的 MIT 源码。独立维护 Windows 文件夹选择、OpenAI 专项 MCP、实时语音插件；不包含安装包、用户数据、密钥或账户信息。当前适配基准为 Pi Roam 1.10.0 Windows Alpha build 202612211633，源文件与上游 main 的原始 blob 一致（location-page.tsx: 5141f46429cd0ee12f5bf66a379be16a6afb8968；server.ts: 5a3e87ad2d324898e037ed8e916a24845c98118f）。分支不代表官方发布。
 
+## Current Windows stable build: 1.12.0 (202612251826)
+
+- Upstream release commit `145f6b3a1f9239e82e587ad60a17290227ae1b55` is the new base. The 1.12 source was merged file-by-file against the exact 1.10 release and the deployed custom source; the release source blobs match the upstream commit. The previous branch remains a merge parent.
+- The complete, independently tested release overlay is `patches/windows-1.12.0-custom.patch`, relative to the installed `@earendil-works/pi-roam` package root (`git apply --check`, then `git apply`). It replaces the sequence of 1.10-specific overlays only for this build. The fork contains the merged runtime source; the overlay also carries the standalone Node regression fixtures.
+- Resolve `__PI_LOCAL_DEVICE_ID__`, `__HERMES_SPECIAL_SERVER_ID__` and `__HERMES_PROVIDER_UUID__` with the existing local resolver scripts before deploying, and materialize the provider ID in the context-default plugin. Keep actual IDs, configs, keys and state outside Git. Existing provider and MCP identities are retained; to change only the model provider display name, use the Global Settings provider item's Rename action.
+- The v2 provider contract retains native model-specific `thinkingLevels`; pricing tier data and the custom per-conversation context budget stay separate. The new native total-spend figure is preserved. After switching builds, refresh the browser: an already-loaded v1 page reconnects with the obsolete model-contract version and will incorrectly show an empty model picker until reloaded.
+- Verification: 27 pure regression cases, 3 background shell checks, 20 voice checks, 22 adapter checks, real-engine boundaries at 128K, economic 272K (222848), 512K, 1M and model maximum, clean plugin startup, actual browser model picker, context budget, native folder entry, voice settings, inline media and home recent sessions. No real microphone recording or paid model test was performed during this upgrade.
+- Back up state/config and the previous launcher before switching the production build. Preserve the old installation for rollback. Windows SSH hosts remain unsupported upstream.
+
 ## 功能
 
 - Windows 原生文件夹选择：共用 sessions/location-page 页面添加 Windows Explorer 文件夹对话框，支持新建目录、默认目录继承、中文路径回填和取消。原有浏览器内目录选择保留。仅本机 Windows、已登录 owner、This device 且具有 Use 权限显示；服务端 owner 检查，固定命令，不增加监听端口。

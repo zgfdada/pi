@@ -4,5 +4,5 @@
 	"title": "Transcript",
 	"description": "A conversation's transcript and the composer, with its buttons, completions and attachments.",
 	"icon": "forum",
-	"requires": ["pi.sessions", "pi.mentions"]
+	"requires": ["pi.sessions", "pi.mentions", "pi.files"]
 }

@@ -135,7 +135,7 @@ export const LoginSourceInfo = union([
 export type LoginSourceInfo = Static<typeof LoginSourceInfo>;
 
 /** A model's prices per million tokens: input, output, cache reads and writes. */
-export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num() });
+export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num(), tiers: opt(arr(obj({ inputTokensAbove: num(), input: num(), output: num(), cacheRead: num(), cacheWrite: num() }))) });
 
 /**
  * A model's summary, as pickers, `models__list` and the Settings part show it (one model's definition: `definition`).

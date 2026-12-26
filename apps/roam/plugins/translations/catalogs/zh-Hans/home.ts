@@ -7,6 +7,13 @@ export const catalog = {
 	namespace: "pi.home",
 	locale: "zh-Hans",
 	messages: {
+    recentSessionsTitle:"最近会话",
+    allSessions:"全部会话",
+    unnamedSession:"未命名会话",
+    recentLoading:"正在加载最近会话…",
+    recentUnavailable:"暂时无法加载最近会话。",
+    recentEmpty:"暂无最近会话，打开编程开始新会话。",
+    recentPartial:"部分最近会话暂时无法加载。",
 		app: "主页",
 		taglineCraft: "随心创造",
 		taglineWith: "与任何人，",

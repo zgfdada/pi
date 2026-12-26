@@ -14,6 +14,7 @@ import { KNOWN_TYPES } from "./file-type.ts";
 import { serveFiles } from "./files-object.ts";
 import { servePlaceFoldersOf } from "./place-folders.ts";
 import { filesPlugin } from "./plugin.ts";
+import { serveNativeArtifactReveal } from "./native-artifact-server.ts";
 import { serveUpload } from "./upload.ts";
 
 /**
@@ -41,6 +42,7 @@ export default defineFacet((host, self) => {
 	servePlaceFoldersOf(host);
 	serveAttachSlots(host);
 	serveFiles(host);
+	serveNativeArtifactReveal(host);
 	serveDownload(host);
 	serveUpload(host);
 	contribute(host, filesPlugin.id("page-media"), (self) => self.contribute(Http, { csp: MEDIA_CSP }));

@@ -86,6 +86,7 @@ import { type FrameParts, frameParts } from "./session-parts.ts";
 import { sessionSettingsPart } from "./session-settings.tsx";
 import { SessionThings, useSessionThings } from "./session-things.tsx";
 import { useShownThings } from "./shown-things.ts";
+import { useSessionOpened } from "./use-session-opened.ts";
 
 /** Where the frame is drawn: in the coding app, or placed by another app, which gives it its header. */
 const FramePlace = createContext<"app" | "placed">("app");
@@ -162,6 +163,7 @@ export function RoutedSessionFrame({
 	const placed = useContext(FramePlace) === "placed";
 	const frameState = (content: ReactNode) => (placed ? content : <BelowTitleRow>{content}</BelowTitleRow>);
 	const failure = held.kind === "failed" ? held.error : agent?.kind === "failed" ? agent.error : undefined;
+	useSessionOpened(session, held.kind === "ready" && main !== undefined && agent === undefined && areaRoute !== undefined);
 	return (
 		<>
 			<MainConversationOf onTold={setTold} session={session} />

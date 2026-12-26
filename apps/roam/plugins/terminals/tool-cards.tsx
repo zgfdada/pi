@@ -1,5 +1,4 @@
-// The transcript's cards of the agents' terminal tools, with the terminal a call used still there as an item card, as
-// the `open` tool's shown thing (its Open in the session's side pane). The card needs the terminal's id: a call's
+// Agent terminal calls remain ordinary steps with an optional link for manual inspection. The card needs the terminal's id: a call's
 // `details` carry it, a settled script's call its subject.
 
 import { CodeSnippet, FileCard, IconButton, Text, Tooltip } from "@earendil-works/elanor-react";
@@ -21,7 +20,7 @@ import { messages } from "./messages.ts";
 import styles from "./tool-cards.module.css";
 import { CAPTURE_TOOL, CLOSE_TOOL, LIST_TOOL, OPEN_TOOL, READ_TOOL, SEND_TOOL } from "./tool-names.ts";
 
-/** Gives the six terminal tools their cards in every transcript: a terminal opened a row and a card of its own. */
+/** Gives terminal tools ordinary step cards; no standalone terminal item in the conversation. */
 export function terminalToolCards(self: FacetSelf): void {
 	toolCard(self, OPEN_TOOL, linkedCard(CALL_LINES[OPEN_TOOL]));
 	for (const tool of [SEND_TOOL, READ_TOOL, CAPTURE_TOOL, LIST_TOOL, CLOSE_TOOL] as const)
@@ -30,23 +29,17 @@ export function terminalToolCards(self: FacetSelf): void {
 
 /**
  * The card of a tool whose call used a terminal still there: its line, its output, the link to the terminal, from the
- * call's details or, a settled script's call, its subject. A row of its own also inside a script (`standalone`): a
- * terminal the agent opened is something people should see without opening anything; that row is the call's line and
- * the terminal's item card (`item`), its output its step's.
+ * call's details or, a settled script's call, its subject. Only expanded call details expose the link.
  */
 function linkedCard(line: LineOf): ToolCard {
 	return {
 		...plainCard(line),
-		hasResult: (call) => used(call) !== undefined,
-		result: ({ call }) => <OpenLink used={used(call)} />,
 		callDetail: ({ call }) => (
 			<>
 				<NestedOutput call={call} />
 				<OpenLink used={used(call)} />
 			</>
 		),
-		standalone: true,
-		item: ({ call }) => <OpenLink used={used(call)} />,
 	};
 }
 

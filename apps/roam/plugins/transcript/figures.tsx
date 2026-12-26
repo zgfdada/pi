@@ -7,9 +7,11 @@
 // without its figure and hides the cache hit rate, so the model picker beside them keeps room: the context's popover
 // then shows the cache's detail below its own.
 
-import { Meter, Skeleton } from "@earendil-works/elanor-react";
 import type { SessionId } from "@earendil-works/pi-roam/v1";
-import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import { budgetLabel, ContextBudgetPicker, useContextBudget, LongPriceBadge, priceTooltip, tokens } from "./context-budget-control.tsx";
+import { budgetDisplaySize, budgetPriceTiers, crossedPriceTiers } from "./context-budget.ts";
+import { Meter, Skeleton } from "@earendil-works/elanor-react";
 import { SessionSpend, type Spend } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ErrorLine,
@@ -44,14 +46,17 @@ import { costFigure, messages } from "./messages.ts";
 export function ConversationFigures({
 	model,
 	size,
-	session,
-	conversation,
+	session, conversation, choice, busy, priceCost,
 }: {
 	readonly model: ConversationModel;
 	readonly size: number | null | undefined;
 	readonly session: SessionId;
 	readonly conversation: ConversationKey;
+	readonly choice: ModelChoice | null | undefined;
+	readonly busy: boolean;
+  readonly priceCost?: import("./context-budget.ts").PriceCost;
 }) {
+	const budget = useContextBudget({session, conversation, choice, size, busy, priceCost});
 	const { t } = useMessages(messages);
 	const state = useSyncExternalStore(model.subscribe, () => model.state());
 	const items = useSyncExternalStore(model.subscribe, () => model.items());
@@ -61,28 +66,30 @@ export function ConversationFigures({
 	// What a view that isn't there or isn't current says is the transcript's: the figures wait for a current one.
 	const loading = state !== "ready";
 	const rate = last === undefined ? null : (cacheHitRate(last) ?? null);
-	const share = shareOf(context, size);
+	const displayedSize = budgetDisplaySize(size,budget.selected);
+	const share = shareOf(context, displayedSize);
 	const semantic = share === undefined || share < 0.8 ? "neutral" : share < 0.95 ? "warning" : "negative";
 	const cacheTrigger = useRef<HTMLButtonElement>(null);
+  const selectedPrice=priceTooltip(priceCost,budgetPriceTiers(priceCost,size,budget.selected));
+  const actualPrice=priceTooltip(priceCost,crossedPriceTiers(priceCost,context));
 	return (
 		<div className={styles.figures} data-composer-figures="">
 			<Figure
 				detail={
 					<>
-						<ContextDetail context={context} size={size} />
+						<ContextDetail context={context} size={displayedSize} />
+						<ContextBudgetPicker budget={budget} />
 						<WhileHidden trigger={cacheTrigger}>
 							<CacheDetail heading="part" last={last} prompts={prompts} />
 						</WhileHidden>
 					</>
 				}
 				kind="context"
-				name={
-					loading || size === undefined
+				name={(loading || size === undefined
 						? t("contextName")
 						: context === undefined
 							? t("contextUnknownName")
-							: t("contextFigureName", context, size)
-				}
+							: t("contextFigureName", context, displayedSize)) + (budget.choices.length && size != null ? ` · 点击调整上下文预算：${budgetLabel(budget.selected, size, budget.key)}` : "") + (selectedPrice ? ` · ${selectedPrice}` : "")}
 			>
 				{/*
 				 * Near the window's end, where compaction comes: a warning from 80%, negative from 95%. Hidden from
@@ -101,7 +108,10 @@ export function ConversationFigures({
 				</Meter.Root>
 				<Shown loading={loading || size === undefined} sample="0.0K/000K">
 					{context === undefined ? t("noFigure") : t("tokenCount", context)}
-					{t("contextSize", size ?? null)}
+					{displayedSize!=null ? `/${tokens(displayedSize)}` : t("contextSize", null)}
+					{size != null && budget.choices.length ? <span data-context-budget-current="" title="点击调整上下文预算">{budget.selected === "max" ? " ▾" : ` · ${budgetLabel(budget.selected, size, budget.key)} ▾`}</span> : null}
+          {selectedPrice ? <> <LongPriceBadge title={selectedPrice} /></> : null}
+          {actualPrice ? <> <LongPriceBadge title={"当前记录的上下文可能超过下一次输入的费率分界；"+actualPrice} actual /></> : null}
 				</Shown>
 			</Figure>
 			<Figure
@@ -199,7 +209,7 @@ function Figure({
 	const popup = usePopup();
 	return (
 		<Popover.Root popup={popup}>
-			<Popover.Trigger aria-label={name} className={styles.figure} data-figure={kind} ref={triggerRef}>
+			<Popover.Trigger aria-label={name} title={kind === "context" ? name : undefined} className={styles.figure} data-figure={kind} ref={triggerRef}>
 				{children}
 			</Popover.Trigger>
 			<Popover.Portal>
@@ -218,7 +228,7 @@ type Part = { readonly key: PartKey; readonly label: string; readonly value: num
 type PartKey = "used" | "read" | "written" | "input" | "output";
 
 /**
- * The context in detail: the part used and the room left of the model's window (`size`); `context` undefined: not
+ * The context in detail: the part used and the room left of the selected nominal budget (`size`); `context` undefined: not
  * known until earlier messages load.
  */
 function ContextDetail({ context, size }: { context: number | undefined; size: number | null | undefined }) {
@@ -231,8 +241,8 @@ function ContextDetail({ context, size }: { context: number | undefined; size: n
 			figure={share === undefined ? used : t("contextShare", share)}
 			foot={
 				<Foot label={t("contextFree")}>
-					{known && context !== undefined ? t("tokenCount", Math.max(size - context, 0)) : t("noFigure")}
-					{known ? <span className={styles.of}> {t("contextOf", size)}</span> : null}
+					{known && context !== undefined ? tokens(Math.max(size - context, 0)) : t("noFigure")}
+					{known ? <span className={styles.of}> / {tokens(size)}</span> : null}
 				</Foot>
 			}
 			parts={[{ key: "used", label: t("contextUsed"), value: context ?? 0, shown: used }]}

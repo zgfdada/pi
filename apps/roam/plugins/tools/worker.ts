@@ -18,6 +18,7 @@ import {
 	thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { agentTools } from "./agent-tools.ts";
+import { backgroundPowerShell, commandSwitch } from "./background-shell.ts";
 import { CODING_SWITCHES, type CodingToolsId, CodingToolsKind } from "./contract.ts";
 import { toolsPlugin } from "./plugin.ts";
 
@@ -42,7 +43,10 @@ export default defineFacet((host, self) => {
 			| undefined;
 		const durableWith = (maxLines: number, maxBytes: number): readonly DurableTool[] => {
 			if (made?.maxLines !== maxLines || made.maxBytes !== maxBytes)
-				made = { maxLines, maxBytes, tools: createCodingTools({ images, maxLines, maxBytes }).tools ?? [] };
+				made = {
+					maxLines, maxBytes,
+					tools: [...(createCodingTools({ images, maxLines, maxBytes }).tools ?? []), backgroundPowerShell({ maxLines, maxBytes })],
+				};
 			return made.tools;
 		};
 		// The thing the part was last given as the nearest: a nearer one made since (or none held any more) calls the
@@ -58,7 +62,7 @@ export default defineFacet((host, self) => {
 			const disabled = use.disabled.value;
 			return {
 				tools: durableWith(use.maxLines.value, use.maxBytes.value)
-					.filter((tool) => !disabled.some((name) => name === tool.name))
+					.filter((tool) => !disabled.some((name) => name === commandSwitch(tool.name)))
 					.map((tool) => codingTool(tool, nearest, inEffect)),
 				...managedPart(disabled),
 				again: againAll(
@@ -81,6 +85,7 @@ export default defineFacet((host, self) => {
 function codingTool(tool: DurableTool, held: Held, inEffect: (thing: CodingToolsId) => boolean): HarnessTool {
 	return {
 		...tool,
+		description: tool.name === "bash" ? tool.description + " Run ordinary commands here in the background without opening a terminal pane. On Windows, prefer the powershell tool for native Windows commands." : tool.description,
 		direct: true,
 		execute: async (args, api, context) => {
 			// A tool acts on the environment, never through the thing: nothing would reject it, so the reference's state
@@ -92,7 +97,7 @@ function codingTool(tool: DurableTool, held: Held, inEffect: (thing: CodingTools
 			if (!inEffect(held.thing)) throw forbidden(`tools: ${tool.name} comes from coding tools no longer in effect`);
 			const use = held.ref.state.value.kind === "live" ? withTicks(held.ref, "use") : undefined;
 			if (use === undefined) throw forbidden(`tools: ${tool.name} is no longer given here`);
-			if (use.disabled.value.some((name) => name === tool.name)) {
+			if (use.disabled.value.some((name) => name === commandSwitch(tool.name))) {
 				throw forbidden(`tools: ${tool.name} is switched off here`);
 			}
 			return tool.execute(args, api, context);

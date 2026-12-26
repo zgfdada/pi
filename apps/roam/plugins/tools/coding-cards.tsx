@@ -11,10 +11,11 @@ import type { CodingTool } from "./contract.ts";
 import { EditDetail, WriteDetail } from "./file-details.tsx";
 
 /** The coding tools' cards, by tool name. */
-export const CODING_CARDS: readonly { readonly tool: CodingTool; readonly card: ToolCard }[] = [
+export const CODING_CARDS: readonly { readonly tool: CodingTool | "powershell"; readonly card: ToolCard }[] = [
 	{ tool: "read", card: readWords },
 	// Their details show what they were given: no input of their own beside it.
 	{ tool: "write", card: { ...writeWords, input: () => null, detail: WriteDetail } },
 	{ tool: "edit", card: { ...editWords, input: () => null, detail: EditDetail } },
 	{ tool: "bash", card: { ...bashWords, input: () => null, detail: CommandDetail } },
+	{ tool: "powershell", card: { ...bashWords, input: () => null, detail: CommandDetail } },
 ];

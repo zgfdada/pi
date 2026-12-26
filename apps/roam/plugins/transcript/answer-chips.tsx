@@ -2,6 +2,9 @@
 // A path's chip draws from its form alone and asks its machine only when pressed (`PathChip`). Outside a transcript (a
 // row drawn alone) an answer's words stay as written.
 
+import { ArtifactCard } from "./artifact-card.tsx";
+import { FileMention } from "../files/file-mention.ts";
+import { artifactName, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
 import { InlineCode } from "@earendil-works/elanor-react";
 import { isFullPath } from "@earendil-works/pi-roam/v1";
 import type { MentionWhere } from "@earendil-works/pi-roam/v1/mentions";
@@ -34,7 +37,8 @@ export function runView(run: Run, mentions: AnswerMentions): ReactNode {
  */
 export function codeOf(code: string, mentions: AnswerMentions, text: string | undefined): ReactNode {
 	const written = <InlineCode>{code}</InlineCode>;
-	const found = codeMention(code, mentions.labels);
+	const explicit = explicitArtifactPath(code) ?? localArtifactPath(code);
+	const found = codeMention(code, mentions.labels) ?? (explicit ? {kind:"path" as const,path:explicit,label:explicit}:undefined);
 	if (found === undefined) return written;
 	if (found.kind === "mention") return <KnownChip known={found.known} where={mentions.where} />;
 	return (
@@ -79,16 +83,18 @@ export function PathChip(props: {
 	const chip = usePathShown(path, folders);
 	if (chip === undefined) return written;
 	const { found } = chip.shown;
-	return (
+	const short = artifactName(path);
+	const fallback = (
 		<MentionChipView
 			check={chip.shown.kind === "placed" ? checked(chip.check, label) : undefined}
-			label={found.label(label)}
+			label={found.label(short ?? label)}
 			place="transcript"
 			subject={found.subject}
 			type={found.type}
 			where={where}
 		/>
 	);
+	return found.type === FileMention.name && short && !found.label(label).endsWith("/") ? <ArtifactCard subject={found.subject} where={where} check={chip.check} fallback={fallback}/> : fallback;
 }
 
 /**

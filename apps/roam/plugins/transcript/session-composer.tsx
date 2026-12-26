@@ -193,11 +193,12 @@ function Wired(
 		[],
 	);
 	const size = contextWindow(shownModels, choice.chosen);
+  const priceCost=shownModels?.find(row=>row.provider===choice.chosen?.provider)?.models.find(info=>info.model===choice.chosen?.model)?.cost;
 	const footer = useMemo(
 		() => (
 			<ComposerFooterView
 				BuiltIn={ComposerFooterImpl}
-				figures={<ConversationFigures conversation={conversation} model={model} session={session} size={size} />}
+				figures={<ConversationFigures model={model} size={size} session={session} conversation={conversation} choice={choice.chosen} busy={busy} priceCost={priceCost} />}
 				location={<SessionLocation conversation={conversation} look="icon" session={session} />}
 				pickers={
 					<FooterPicker
@@ -210,7 +211,7 @@ function Wired(
 				}
 			/>
 		),
-		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size],
+		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size, busy, priceCost],
 	);
 	// The feed's Configure, whose `compact` runs through an action of its own on it: the feed stays held while a
 	// compaction is out (the composer's own action, which runs `send`, names no object). `overlap`: a second one while

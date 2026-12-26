@@ -10,6 +10,7 @@ import { codingPlugin } from "./plugin.ts";
 export { messages } from "./messages.ts";
 /** The coding app's and the project view's tokens (made in `plugin.ts`, beside the maker). */
 export { CodingApp, ProjectView } from "./plugin.ts";
+export { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
 
 /** A project's make input (see `Project`). */
 export const ProjectInput = obj({

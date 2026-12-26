@@ -22,8 +22,8 @@ and change it.
 
 ## For agents
 
-The four tools are direct tools: call them as `read`, `write`, `edit` and `bash`, in a script as `tools.read()` and so
-on.
+The coding tools are direct tools: call them as `read`, `write`, `edit` and `bash`, in a script as `tools.read()` and so
+on. The same Run commands switch (`bash`) also controls `powershell`, a native, non-interactive background command tool for Windows. Prefer it for Windows file checks, scripts, media processing and conversion. Both command tools run through the conversation environment and keep diagnostics in expandable Steps.
 
 The switches are behind code mode, in `pi__tools__coding`:
 

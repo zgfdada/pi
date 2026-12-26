@@ -10,6 +10,13 @@ const LIST = new Intl.ListFormat("en", { type: "conjunction" });
 export const messages = homePlugin.messages({
 	en: {
 		app: "Home",
+    recentSessionsTitle:"Recent sessions",
+    allSessions:"All sessions",
+    unnamedSession:"Untitled session",
+    recentLoading:"Loading recent sessions…",
+    recentUnavailable:"Recent sessions are unavailable.",
+    recentEmpty:"No recent sessions yet. Open Coding to start one.",
+    recentPartial:"Some recent sessions could not be loaded.",
 		taglineCraft: "Craft anything,",
 		taglineWith: "with anyone,",
 		taglineWhere: "anywhere",

@@ -13,8 +13,8 @@ import { terminalTools } from "./tools.ts";
 export default defineFacet((host, self) => {
 	switchesTools(self, TerminalToolsKind, {
 		description:
-			"Terminals people watch in the Terminals pane: drive interactive programs, dev servers, REPLs and editors; " +
-			"never instead of bash.",
+			"Interactive terminals kept for optional manual inspection: drive interactive programs, persistent dev servers, REPLs and editors only; " +
+			"never instead of background bash or powershell. For routine shell commands and media generation/conversion, use the background command tools and keep the transcript uncluttered.",
 		names: TERMINAL_SWITCHES,
 		seed: "Terminal tools",
 	});

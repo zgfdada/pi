@@ -50,9 +50,7 @@ if (!dev.running) return dev.output;
 await tools.pi__terminals__tools__send({ window: "dev", keys: ["C-c"], wait: "exit" });
 ```
 
-The terminal tools are for interactive programs, dev servers, REPLs and editors; plain commands go through `bash`.
-A call that opens a terminal shows its card in the transcript, even inside a script. Press the title or the icon
-("Open Terminal 3", for example) to see that terminal in the session's Terminals pane.
+The terminal tools are for interactive programs, persistent dev servers, REPLs and editors; plain commands go through background `powershell` on Windows or `bash` on Unix. Agent terminal calls never open the browser pane automatically and their output remains in expandable Steps. A person can manually open a terminal from the session's Terminals pane or its expanded call detail.
 
 ## For people
 - **The Terminals pane** of a session (its "+" menu, or Open terminal): New opens a terminal where the session works

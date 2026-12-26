@@ -4,12 +4,13 @@
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { serveMarks, serveSelections } from "@earendil-works/pi-roam/v1/server";
 import { Pinned, PinnedSessions } from "./pins.ts";
+import { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
 import { serveProject } from "./project.ts";
 import { serveStarter } from "./starter.ts";
 
 export default defineFacet((host) => {
 	serveProject(host);
-	serveMarks(host, [Pinned]);
-	serveSelections(host, [PinnedSessions]);
+	serveMarks(host, [Pinned, OpenedAt]);
+	serveSelections(host, [PinnedSessions, RecentlyActiveSessions, RecentlyOpenedSessions]);
 	serveStarter(host);
 });

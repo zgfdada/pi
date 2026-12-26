@@ -1,0 +1,1825 @@
+--- a/plugins/coding/contract.ts
++++ b/plugins/coding/contract.ts
+@@ -10,6 +10,7 @@
+ export { messages } from "./messages.ts";
+ /** The coding app's and the project view's tokens (made in `plugin.ts`, beside the maker). */
+ export { CodingApp, ProjectView } from "./plugin.ts";
++export { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
+ 
+ /** A project's make input (see `Project`). */
+ export const ProjectInput = obj({
+--- /dev/null
++++ b/plugins/coding/recent-sessions.ts
+@@ -0,0 +1,11 @@
++import {type EpochMs,int,NO_TIME} from "@earendil-works/pi-roam/v1";
++import {SessionWorkspace} from "@earendil-works/pi-roam/v1/sessions";
++import {codingPlugin} from "./plugin.ts";
++/** A person's own session-opening time, separate from the answer's read mark and shared activity. */
++export const OpenedAt=codingPlugin.mark("opened-at",int<EpochMs>({min:0}),NO_TIME,{rises:true});
++export const RecentlyActiveSessions=codingPlugin.selection("recent-active-sessions",{
++  kinds:[SessionWorkspace],depth:"below",sort:[{by:"touchedAt",dir:"desc"}]
++});
++export const RecentlyOpenedSessions=codingPlugin.selection("recent-opened-sessions",{
++  kinds:[SessionWorkspace],depth:"below",sort:[{by:"mark",mark:OpenedAt.name,dir:"desc"},{by:"touchedAt",dir:"desc"}]
++});
+--- a/plugins/coding/server.ts
++++ b/plugins/coding/server.ts
+@@ -4,12 +4,13 @@
+ import { defineFacet } from "@earendil-works/pi-roam/v1";
+ import { serveMarks, serveSelections } from "@earendil-works/pi-roam/v1/server";
+ import { Pinned, PinnedSessions } from "./pins.ts";
++import { OpenedAt, RecentlyActiveSessions, RecentlyOpenedSessions } from "./recent-sessions.ts";
+ import { serveProject } from "./project.ts";
+ import { serveStarter } from "./starter.ts";
+ 
+ export default defineFacet((host) => {
+ 	serveProject(host);
+-	serveMarks(host, [Pinned]);
+-	serveSelections(host, [PinnedSessions]);
++	serveMarks(host, [Pinned, OpenedAt]);
++	serveSelections(host, [PinnedSessions, RecentlyActiveSessions, RecentlyOpenedSessions]);
+ 	serveStarter(host);
+ });
+--- a/plugins/coding/session-frame.tsx
++++ b/plugins/coding/session-frame.tsx
+@@ -86,6 +86,7 @@
+ import { sessionSettingsPart } from "./session-settings.tsx";
+ import { SessionThings, useSessionThings } from "./session-things.tsx";
+ import { useShownThings } from "./shown-things.ts";
++import { useSessionOpened } from "./use-session-opened.ts";
+ 
+ /** Where the frame is drawn: in the coding app, or placed by another app, which gives it its header. */
+ const FramePlace = createContext<"app" | "placed">("app");
+@@ -162,6 +163,7 @@
+ 	const placed = useContext(FramePlace) === "placed";
+ 	const frameState = (content: ReactNode) => (placed ? content : <BelowTitleRow>{content}</BelowTitleRow>);
+ 	const failure = held.kind === "failed" ? held.error : agent?.kind === "failed" ? agent.error : undefined;
++	useSessionOpened(session, held.kind === "ready" && main !== undefined && agent === undefined && areaRoute !== undefined);
+ 	return (
+ 		<>
+ 			<MainConversationOf onTold={setTold} session={session} />
+--- a/plugins/coding/start-composer.tsx
++++ b/plugins/coding/start-composer.tsx
+@@ -29,6 +29,8 @@
+ import {
+ 	awaitWithContext,
+ 	type Context,
++	type SessionId,
++	plugin,
+ 	type Makes,
+ 	mayMake,
+ 	type RolePlaceRow,
+@@ -47,6 +49,7 @@
+ } from "@earendil-works/pi-roam/v1/sessions";
+ import {
+ 	ErrorLine,
++	namedContext,
+ 	type Held,
+ 	type Hold,
+ 	PiMark,
+@@ -114,6 +117,9 @@
+ const NO_READ = [] as const;
+ 
+ const WAITING: StartState = { kind: "waiting" };
++
++// An optional local voice plugin can create the same session a normal composer send would open.
++const VoiceStartContext=namedContext<((ctx:Context,created:(session:SessionId)=>void)=>Promise<void>)|undefined>(plugin("zt.hermes-voice").id("start-context"),undefined);
+ 
+ /** The start composer, its Where preset to `place` (see the file's head): `StartComposer`'s implementation. */
+ export function StartComposerImpl(props: StartComposerProps) {
+@@ -206,6 +212,7 @@
+ 			links.open({ kind: "workspace", workspace: session });
+ 		} else onStarted(session);
+ 	};
++	const beginVoiceSession=(ctx:Context,created:(session:SessionId)=>void)=>send([], {whenBusy:"followUp",to:"agent"},ctx,created);
+ 	// The location shown: the person's pick here, else the Defaults' (`null`: a scratch folder on This device).
+ 	const shownLocation = location === undefined ? defaults?.location : location;
+ 	// The folder the completions read there: a scratch folder has none yet (`null`: This device's home).
+@@ -277,6 +284,7 @@
+ 							<FirstLogin workspace={where} />
+ 						</div>
+ 					) : null}
++					<VoiceStartContext.Provider value={beginVoiceSession}>
+ 					<Composer
+ 						draft={`start/${place}`}
+ 						footer={footer}
+@@ -285,6 +293,7 @@
+ 						send={send}
+ 						where={writes}
+ 					/>
++					</VoiceStartContext.Provider>
+ 				</div>
+ 			</TranscriptColumn>
+ 		</AttachDrop>
+--- /dev/null
++++ b/plugins/coding/use-session-opened.ts
+@@ -0,0 +1,18 @@
++import {type SessionId,epochNow,MyMarks} from "@earendil-works/pi-roam/v1";
++import {PageConnection,useAction,useHeld,useMe,useRegistry} from "@earendil-works/pi-roam/v1/web";
++import {useEffect,useMemo} from "react";
++import {OpenedAt} from "./recent-sessions.ts";
++/** Capture only an authorized session opened by the current person. No global session activity mutation. */
++export function useSessionOpened(session:SessionId,ready:boolean){
++  const me=useMe();
++  const hold=useHeld(MyMarks,ready&&me?.kind==="person"?{}:undefined,[] as const);
++  const marks=hold.kind==="ready"?hold.held:undefined;
++  const {overlap}=useAction(marks);
++  const connection=useRegistry(PageConnection);
++  const connected=connection===undefined||connection==="connected";
++  const openedAt=useMemo(()=>epochNow(),[session]);
++  useEffect(()=>{
++    if(!connected||!ready||!marks)return;
++    void overlap(ctx=>marks.plain.set({workspace:session,row:session,mark:OpenedAt.name,value:openedAt},ctx));
++  },[connected,ready,marks,session,openedAt,overlap]);
++}
+--- /dev/null
++++ b/plugins/files/artifact-policy.test.ts
+@@ -0,0 +1,29 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import * as p from './artifact-policy.ts';
++test('short filename is independent of separators and folder names',()=>{
++ assert.equal(p.artifactName('C:\\Users\\example\\work\\portrait.png'),'portrait.png');
++ assert.equal(p.artifactName('/work/sub/audio.wav'),'audio.wav');
++ assert.equal(p.artifactName('report.pdf'),'report.pdf');
++ assert.equal(p.artifactName('C:\\work\\sub\\'),undefined);
++});
++test('only inert media formats may preview inline',()=>{
++ for(const name of ['x.png','x.jpg','x.webp','x.wav','x.mp3','x.flac','x.mp4','x.webm']) assert.ok(p.artifactKind(name));
++ for(const name of ['x.svg','x.html','x.js','x.pdf','x.exe','x.png.exe']) assert.equal(p.artifactKind(name),undefined);
++});
++test('download collision suffix preserves extension and filename bound',()=>{
++ assert.equal(p.collisionName('portrait.png','abc12345'),'portrait-abc12345.png');
++ assert.equal(p.collisionName('README','abc12345'),'README-abc12345');
++ assert.ok(p.collisionName('a'.repeat(250)+'.png','abc12345').length<=255);
++});
++test('fallback scope cannot escape destination directory',()=>{
++ assert.equal(p.scopeSegment('main'),'main');
++ assert.equal(p.scopeSegment('../outside'),undefined);
++ assert.equal(p.scopeSegment('a/b'),undefined);
++});
++test('absolute filenames containing spaces and unicode are recognized without accepting shell syntax',()=>{
++ assert.equal(p.explicitArtifactPath('C:\\work folder\\图片 1.png'),'C:\\work folder\\图片 1.png');
++ assert.equal(p.explicitArtifactPath('/working folder/report.pdf'),'/working folder/report.pdf');
++ assert.equal(p.explicitArtifactPath('echo x.png'),undefined);
++ assert.equal(p.explicitArtifactPath('C:\\work\\x.png | cmd'),undefined);
++});
+--- /dev/null
++++ b/plugins/files/artifact-policy.ts
+@@ -0,0 +1,63 @@
++// Pure helpers: a visible file name is never a directory; only inert native media formats are rendered.
++export function artifactName(path:string):string|undefined {
++ if(!path||/[\\/]$/.test(path))return undefined;
++ const name=path.split(/[\\/]/).at(-1);
++ return name&&name!=='.'&&name!=='..'?name:undefined;
++}
++const media={image:new Set(['png','jpg','jpeg','gif','webp','avif','bmp','ico']),audio:new Set(['mp3','m4a','aac','wav','flac','ogg','oga','opus']),video:new Set(['mp4','m4v','mov','webm','ogv'])} as const;
++export function artifactKind(name:string):keyof typeof media|undefined {
++ const dot=name.lastIndexOf('.'); if(dot<=0)return undefined;
++ const ext=name.slice(dot+1).toLowerCase();return (Object.keys(media) as (keyof typeof media)[]).find(k=>media[k].has(ext));
++}
++export function collisionName(name:string,suffix:string):string {
++ const dot=name.lastIndexOf('.');const ext=dot>0?name.slice(dot):'';const base=dot>0?name.slice(0,dot):name;
++ return base.slice(0,Math.max(1,255-ext.length-suffix.length-1))+'-'+suffix+ext;
++}
++export function scopeSegment(value:string):string|undefined {return /^[A-Za-z0-9_-]{1,128}$/.test(value)?value:undefined;}
++export function explicitArtifactPath(value:string):string|undefined {
++ // Only an absolute path with a file-like last component, not a quoted command or URL.
++ if(value.length>4096||!(/^[A-Za-z]:[\\/]|^\/(?!\/)/.test(value))||/[\x00-\x1f"'`<>*?|;$]/.test(value)||!(/\.[\p{L}\p{N}]{1,14}$/u.test(value)))return undefined;
++ return value;
++}
++
++// Elanor correctly disallows file: as browser navigation and would otherwise drop its
++// target before AnswerLink can handle it. Keep local artifact destinations as an inert,
++// private renderer marker, never an actual browser navigation or resource address.
++const ARTIFACT_LINK_PREFIX = '/__pi_local_artifact__/';
++function validArtifactPath(path:string):boolean {
++ if(!path || path.length>4096 || path.trim()!==path || /[\x00-\x1f"'`<>*?|;$#]/.test(path))return false;
++ if(/^[\\/]{2}/.test(path) || path.startsWith(ARTIFACT_LINK_PREFIX))return false;
++ if(path.replace(/^[A-Za-z]:[\\/]/,'').includes(':'))return false;
++ if(path.startsWith('~') && !/^~[\\/]/.test(path))return false;
++ return /\.[\p{L}\p{N}]{1,14}$/u.test(path);
++}
++/** Local media paths, including a percent-encoded local file URL; never a remote URL or UNC share. */
++export function localArtifactPath(raw:string):string|undefined {
++ if(!raw || raw.length>16384 || /[\x00-\x1f]/.test(raw))return undefined;
++ let path:string;
++ try {
++  if(/^file:\/\//i.test(raw)){
++   const url=new URL(raw);
++   if(url.protocol!=='file:' || (url.host && url.host!=='localhost') || url.username || url.password || url.search || url.hash)return undefined;
++   path=decodeURIComponent(url.pathname).replace(/^\/(?=[A-Za-z]:[\\/])/,'');
++  }else{
++   if(/^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw))return undefined;
++   path=decodeURIComponent(raw);
++   const name=artifactName(path);
++   if(!name || !artifactKind(name))return undefined;
++  }
++ }catch{return undefined;}
++ return validArtifactPath(path)?path:undefined;
++}
++export function artifactLinkMarker(raw:string):string|undefined {
++ const path=localArtifactPath(raw);
++ return path===undefined?undefined:ARTIFACT_LINK_PREFIX+encodeURIComponent(path);
++}
++/** Decode only the renderer marker, revalidate the path, and return no actual href. */
++export function artifactLinkPath(href:string):string|undefined {
++ if(!href.startsWith(ARTIFACT_LINK_PREFIX))return undefined;
++ try {
++  const path=decodeURIComponent(href.slice(ARTIFACT_LINK_PREFIX.length));
++  return validArtifactPath(path)?path:undefined;
++ }catch{return undefined;}
++}
+--- /dev/null
++++ b/plugins/files/native-artifact-reveal.ts
+@@ -0,0 +1,7 @@
++import {method,obj,str,Server,WorkspaceId,TypedPath} from '@earendil-works/pi-roam/v1';
++import { filesPlugin } from './plugin.ts';
++// Owner-only server action (not an Agent tool): opens the native Windows location of a checked file.
++export const NativeArtifactReveal=filesPlugin.remote('native-artifact-reveal',{
++ version:1,params:{},hostAddress:()=>Server(),admission:obj({}),state:{},
++ methods:{reveal:method(obj({workspace:WorkspaceId,machine:str({min:1,max:200}),path:TypedPath}),obj({opened: str()}))}
++});
+--- /dev/null
++++ b/plugins/files/native-artifact-server.ts
+@@ -0,0 +1,53 @@
++import { spawn } from 'node:child_process';
++import { join } from 'node:path';
++import { admitOwner, OneThing } from '@earendil-works/pi-roam/v1/server';
++import { ThisDevice } from '@earendil-works/pi-roam/v1/environments';
++import { NativeArtifactReveal } from './native-artifact-reveal.ts';
++import { Files } from './contract.ts';
++
++// Fixed Windows Shell API. The path is data passed through an environment variable, never shell syntax.
++const SCRIPT=`
++$ErrorActionPreference='Stop'
++Add-Type -TypeDefinition @"
++using System;
++using System.Runtime.InteropServices;
++public static class PiArtifactReveal {
++ [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=true)]
++ static extern int SHParseDisplayName(string name, IntPtr bind, out IntPtr pidl, uint flags, out uint attributes);
++ [DllImport("shell32.dll", PreserveSig=true)]
++ static extern int SHOpenFolderAndSelectItems(IntPtr pidl, uint count, IntPtr items, uint flags);
++ public static void Reveal(string file) {
++  IntPtr pidl; uint attributes;
++  int hr=SHParseDisplayName(file, IntPtr.Zero, out pidl, 0, out attributes);
++  if(hr<0)Marshal.ThrowExceptionForHR(hr);
++  try { hr=SHOpenFolderAndSelectItems(pidl,0,IntPtr.Zero,0);if(hr<0)Marshal.ThrowExceptionForHR(hr); }
++  finally { Marshal.FreeCoTaskMem(pidl); }
++ }
++}
++"@
++[PiArtifactReveal]::Reveal($env:PI_ROAM_NATIVE_REVEAL_FILE)
++`;
++export function revealNative(file:string,signal:AbortSignal|undefined):Promise<void>{
++ if(process.platform!=='win32'||!(/^[a-zA-Z]:[\\/]/.test(file))||/[\x00-\x1f]/.test(file))return Promise.reject(Error('Native Windows Explorer is unavailable for this path.'));
++ if(signal?.aborted)return Promise.reject(Error('Cancelled.'));
++ const exe=join(process.env.SystemRoot??'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
++ const encoded=Buffer.from(SCRIPT,'utf16le').toString('base64');
++ return new Promise((resolve,reject)=>{
++  const child=spawn(exe,['-NoLogo','-NoProfile','-NonInteractive','-STA','-EncodedCommand',encoded],{shell:false,windowsHide:true,env:{...process.env,PI_ROAM_NATIVE_REVEAL_FILE:file},stdio:'ignore'});
++  let done=false;const finish=(error?:Error)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',cancel);error?reject(error):resolve()};
++  const cancel=()=>{try{child.kill()}catch{}finish(Error('Cancelled.'))};const timer=setTimeout(()=>{try{child.kill()}catch{}finish(Error('Opening Windows Explorer timed out.'))},15000);
++  signal?.addEventListener('abort',cancel,{once:true});child.on('error',()=>finish(Error('Could not launch Windows Explorer.')));child.on('exit',code=>finish(code===0?undefined:Error('Windows Explorer could not select the file.')));
++ });
++}
++export function serveNativeArtifactReveal(host:any){
++ host.serve(NativeArtifactReveal,(_params:any,_principal:any,_admitted:any,self:any)=>{
++ const device=self.get(OneThing,{kind:ThisDevice.name}).thing;
++ return {reveal:async({workspace,machine,path}:any,ctx:any)=>{
++  // Refuse remote machines and non-owner callers; the native operation is never available to agents.
++  if(String(device.value)!==String(machine)||process.platform!=='win32')throw Error('Native reveal is available only on this Windows device.');
++  const files=await ctx.get(Files,{workspace,machine});
++  try{const entry=await files.info({path},ctx);if(entry.kind!=='file')throw Error('The path is not a regular file.');
++   await revealNative(entry.path,ctx.abortSignal);return {opened:entry.name};
++  }finally{files.release()}
++ }};},{admit:admitOwner});
++}
+--- a/plugins/files/server.ts
++++ b/plugins/files/server.ts
+@@ -14,6 +14,7 @@
+ import { serveFiles } from "./files-object.ts";
+ import { servePlaceFoldersOf } from "./place-folders.ts";
+ import { filesPlugin } from "./plugin.ts";
++import { serveNativeArtifactReveal } from "./native-artifact-server.ts";
+ import { serveUpload } from "./upload.ts";
+ 
+ /**
+@@ -41,6 +42,7 @@
+ 	servePlaceFoldersOf(host);
+ 	serveAttachSlots(host);
+ 	serveFiles(host);
++	serveNativeArtifactReveal(host);
+ 	serveDownload(host);
+ 	serveUpload(host);
+ 	contribute(host, filesPlugin.id("page-media"), (self) => self.contribute(Http, { csp: MEDIA_CSP }));
+--- a/plugins/home/first-run.tsx
++++ b/plugins/home/first-run.tsx
+@@ -51,6 +51,7 @@
+ import { EASE_IN_OUT, EASE_OUT, M, reducedMotion, rise, settled, sink } from "./motion.ts";
+ import { ProviderChoice, type SignedIn } from "./provider-choice.tsx";
+ import { RadiusRows } from "./radius-rows.tsx";
++import { RecentSessions } from "./recent-sessions.tsx";
+ import { type Steps, stopped, useScript } from "./script.ts";
+ import { type Link, LinkWire, MapWires } from "./wires.tsx";
+ 
+@@ -482,6 +483,7 @@
+ 				/>
+ 				{narrow || returning ? null : <LinkWire act={view.act} link={view.link} stageRef={parts.stage} />}
+ 			</div>
++			{returning ? <RecentSessions pi={pi} /> : null}
+ 		</div>
+ 	);
+ }
+--- a/plugins/home/messages.ts
++++ b/plugins/home/messages.ts
+@@ -10,6 +10,13 @@
+ export const messages = homePlugin.messages({
+ 	en: {
+ 		app: "Home",
++    recentSessionsTitle:"Recent sessions",
++    allSessions:"All sessions",
++    unnamedSession:"Untitled session",
++    recentLoading:"Loading recent sessions…",
++    recentUnavailable:"Recent sessions are unavailable.",
++    recentEmpty:"No recent sessions yet. Open Coding to start one.",
++    recentPartial:"Some recent sessions could not be loaded.",
+ 		taglineCraft: "Craft anything,",
+ 		taglineWith: "with anyone,",
+ 		taglineWhere: "anywhere",
+--- /dev/null
++++ b/plugins/home/recent-rank.test.ts
+@@ -0,0 +1,22 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {rankRecent,recentAt} from "./recent-rank.ts";
++const key="pi.coding.opened-at";
++const row=(id:string,touchedAt:number,openedAt?:number)=>({row:id,name:id,touchedAt,marks:{[key]:openedAt}});
++test("recent open and actual use are both chronological, independent of list source",()=>{
++  const results=rankRecent([row("used",400),row("old",100)],[row("viewed",50,500),row("used",400,300)],key,10);
++  assert.deepEqual(results.map(r=>r.row),["viewed","used","old"]);
++  assert.equal(recentAt(results[0],key),500);
++});
++test("duplicate rows never duplicate display and newer timestamps win",()=>{
++  const results=rankRecent([row("x",100,200)],[row("x",100,300)],key,10);
++  assert.equal(results.length,1); assert.equal(recentAt(results[0],key),300);
++});
++test("limits the display and handles absent or malformed open marker",()=>{
++  const rows=[row("a",30),row("b",20,Number.NaN),row("c",10,0)];
++  assert.deepEqual(rankRecent(rows,[],key,2).map(r=>r.row),["a","b"]);
++  assert.deepEqual(rankRecent([],[],key,10),[]);
++});
++test("ties are deterministic and input is not mutated",()=>{
++  const a=[row("b",100),row("a",100)]; assert.deepEqual(rankRecent(a,[],key,10).map(r=>r.row),["a","b"]); assert.equal(a[0].row,"b");
++});
+--- /dev/null
++++ b/plugins/home/recent-rank.ts
+@@ -0,0 +1,12 @@
++/** Both source lists are the server's authorized, unarchived Selection projections. */
++type RecentRow={readonly row:string;readonly touchedAt:number;readonly marks:Readonly<Record<string,unknown>>};
++function valid(at:unknown):number {return typeof at==="number"&&Number.isFinite(at)&&at>0?at:0;}
++export function recentAt(row:RecentRow,mark:string):number {return Math.max(valid(row.touchedAt),valid(row.marks[mark]));}
++export function rankRecent<T extends RecentRow>(active:readonly T[],opened:readonly T[],mark:string,limit:number):T[]{
++  const unique=new Map<string,T>();
++  for(const row of [...active,...opened]){
++    const before=unique.get(row.row);
++    if(before===undefined||recentAt(row,mark)>recentAt(before,mark))unique.set(row.row,row);
++  }
++  return [...unique.values()].sort((a,b)=>recentAt(b,mark)-recentAt(a,mark)||(a.row<b.row?-1:a.row>b.row?1:0)).slice(0,limit);
++}
+--- /dev/null
++++ b/plugins/home/recent-sessions.module.css
+@@ -0,0 +1,57 @@
++.section {
++  inline-size: min(100%, 48rem);
++  margin-inline: auto;
++  min-inline-size: 0;
++  color: var(--semantic-color-text-primary);
++}
++.header {
++  display:flex;
++  align-items:baseline;
++  justify-content:space-between;
++  gap:1rem;
++  margin-block-end:.65rem;
++}
++.header h2 {
++  font: var(--semantic-typography-ui-primary);
++  font-weight:600;
++  margin:0;
++}
++.all {
++  color:var(--semantic-color-text-secondary);
++  font:var(--semantic-typography-ui-secondary);
++  text-decoration:none;
++  white-space:nowrap;
++}
++.all:hover{text-decoration:underline;}
++.list {
++  list-style:none;
++  margin:0;
++  padding:0;
++  border:1px solid var(--semantic-color-border-default,#8884);
++  border-radius:var(--semantic-dimension-radius-medium,8px);
++  overflow:hidden;
++}
++.list li+li{border-block-start:1px solid var(--semantic-color-border-default,#8883);}
++.row {
++  display:flex;
++  align-items:center;
++  gap:1rem;
++  justify-content:space-between;
++  min-block-size:2.6rem;
++  padding:.55rem .85rem;
++  box-sizing:border-box;
++  text-decoration:none;
++  color:inherit;
++  font:var(--semantic-typography-ui-secondary);
++}
++.row:hover{background:var(--semantic-color-background-fill-ghost-neutral-hover,#8882);}
++.row:focus-visible{outline:2px solid var(--semantic-color-focus-ring,#4581b7);outline-offset:-2px;}
++.name {min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
++.end{display:flex;align-items:center;gap:.7rem;flex:none;color:var(--semantic-color-text-secondary);}
++.time{font:var(--semantic-typography-ui-tertiary);font-variant-numeric:tabular-nums;}
++.arrow{font-size:1.15rem;line-height:1;}
++.empty,.note{font:var(--semantic-typography-ui-secondary);color:var(--semantic-color-text-secondary);margin:.7rem 0;}
++@media(width < 48rem){
++ .row{padding-inline:.65rem;}
++ .end{gap:.4rem;}
++}
+--- /dev/null
++++ b/plugins/home/recent-sessions.tsx
+@@ -0,0 +1,46 @@
++import {type EpochMs,type WorkspaceId} from "@earendil-works/pi-roam/v1";
++import {CodingApp} from "@earendil-works/pi-roam/v1/coding";
++import {OpenedAt,RecentlyActiveSessions,RecentlyOpenedSessions} from "../coding/recent-sessions.ts";
++import {useLinks,useMessages,useSelection} from "@earendil-works/pi-roam/v1/web";
++import {TimeAgo} from "@earendil-works/pi-roam/v1/web/sessions";
++import {messages} from "./messages.ts";
++import {rankRecent,recentAt} from "./recent-rank.ts";
++import styles from "./recent-sessions.module.css";
++
++const LIMIT=10;
++/** Home's returning view: two permission-filtered selections, merged by max(activity, personal open-time). */
++export function RecentSessions({pi}:{readonly pi:WorkspaceId}){
++  const active=useSelection(RecentlyActiveSessions,{workspace:pi});
++  const opened=useSelection(RecentlyOpenedSessions,{workspace:pi});
++  const links=useLinks();
++  const {t,locale}=useMessages(messages);
++  const loading=active.kind==="loading"||opened.kind==="loading";
++  const failed=active.kind==="failed"||active.kind==="unavailable"||opened.kind==="failed"||opened.kind==="unavailable";
++  // A page is normally 50 per selection; top ten of max(a,b) must be in either respective top ten.
++  const rows=rankRecent(active.kind==="ready"?active.rows:[],opened.kind==="ready"?opened.rows:[],OpenedAt.name,LIMIT);
++  return (
++    <section className={styles.section} aria-labelledby="home-recent-title" data-home-recent-sessions="">
++      <header className={styles.header}>
++        <h2 id="home-recent-title">{t("recentSessionsTitle")}</h2>
++        <a className={styles.all} href={links.href({kind:"workspace",workspace:pi},{kind:"app",app:CodingApp})}>{t("allSessions")}</a>
++      </header>
++      {rows.length ? (
++        <ul className={styles.list}>
++          {rows.map(row=>{
++            const at=recentAt(row,OpenedAt.name) as EpochMs;
++            return <li key={row.row}>
++              <a className={styles.row} data-home-session={row.row} href={links.href({kind:"workspace",workspace:row.row},{kind:"app",app:CodingApp})}>
++                <span className={styles.name} title={row.name||t("unnamedSession")}>{row.name||t("unnamedSession")}</span>
++                <span className={styles.end}>
++                  <TimeAgo at={at} className={styles.time} title={at?new Date(at).toLocaleString(locale):undefined}/>
++                  <span aria-hidden="true" className={styles.arrow}>›</span>
++                </span>
++              </a>
++            </li>;
++          })}
++        </ul>
++      ) : <p className={styles.empty} role="status">{loading?t("recentLoading"):failed?t("recentUnavailable"):t("recentEmpty")}</p>}
++      {failed&&rows.length?<p className={styles.note} role="status">{t("recentPartial")}</p>:null}
++    </section>
++  );
++}
+--- /dev/null
++++ b/plugins/mcp/artifact-routing.test.ts
+@@ -0,0 +1,4 @@
++import test from 'node:test';import assert from 'node:assert/strict';import {scopedDirectory} from './artifact-routing.ts';
++const loc={machine:'local',folder:'C:\\work\\project'};
++test('routes generation to actual workspace rather than adapter or user home',()=>{assert.equal(scopedDirectory(loc,'local','C:\\Users\\person','C:\\Pi\\scratch','abc'),loc.folder);assert.match(scopedDirectory({...loc,folder:'C:\\Users\\person'},'local','C:\\Users\\person','C:\\Pi\\scratch','abc'),/^C:\\Pi\\scratch\\artifacts\\[a-f0-9]{24}$/);});
++test('refuses remote machine or missing folder, does not trust relative path',()=>{assert.throws(()=>scopedDirectory({...loc,machine:'foreign'},'local','C:\\Users\\person','C:\\Pi\\scratch','abc'));assert.throws(()=>scopedDirectory(undefined,'local','C:\\Users\\person','C:\\Pi\\scratch','abc'));assert.throws(()=>scopedDirectory({...loc,folder:'..\\foo'},'local','C:\\Users\\person','C:\\Pi\\scratch','abc'));});
+--- /dev/null
++++ b/plugins/mcp/artifact-routing.ts
+@@ -0,0 +1,14 @@
++import { win32 } from 'node:path';
++import { createHash } from 'node:crypto';
++export const LOCAL_DEVICE_ID='__PI_LOCAL_DEVICE_ID__';
++export const SPECIAL_SERVER_ID='__HERMES_SPECIAL_SERVER_ID__';
++export const SCOPED_TOOLS=new Set(['generate_image','edit_image','text_to_speech','compose_video','create_narrated_video','transcribe_audio','embed','audio_chat','classify','moderate','analyze_audio']);
++export function scopedDirectory(location:{machine:string;folder:string}|undefined,localId:string,home:string,scratch:string,conversation:string):string {
++ if(!location||location.machine!==localId||!win32.isAbsolute(location.folder)||location.folder.startsWith('\\\\'))throw Error('Choose a local Windows working folder before using this generation tool.');
++ const folder=win32.resolve(location.folder);
++ if(folder.toLowerCase()===win32.resolve(home).toLowerCase()){
++  const key=createHash('sha256').update(conversation).digest('hex').slice(0,24);
++  return win32.join(scratch,'artifacts',key);
++ }
++ return folder;
++}
+--- a/plugins/mcp/worker.ts
++++ b/plugins/mcp/worker.ts
+@@ -25,6 +25,10 @@
+ 	untilAborted,
+ 	withTicks,
+ } from "@earendil-works/pi-roam/v1";
++import { homedir } from "node:os";
++import { join } from "node:path";
++import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
++import { LOCAL_DEVICE_ID, SPECIAL_SERVER_ID, SCOPED_TOOLS, scopedDirectory } from "./artifact-routing.ts";
+ import { createMcpToolName, type ToolNamespace, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
+ import { MachineFetches, MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
+ import {
+@@ -69,7 +73,7 @@
+ 		const servers = serversOf(things);
+ 		const taken = new Set(servers.map(({ part }) => part));
+ 		const fromFiles = fileTools(files, taken);
+-		const entries = [...servers.flatMap(thingEntries), ...fromFiles.entries];
++		const entries = [...servers.flatMap(server=>thingEntries(server,files)), ...fromFiles.entries];
+ 		// A name two tools would share (`a-b` and `a_b`) gets pi-mcp's hash for both, whatever the listing's order: a
+ 		// relisting never hands a script's name to another tool.
+ 		const plainOf = (entry: ToolEntry) => createMcpToolName(entry.part, entry.tool);
+@@ -106,7 +110,8 @@
+ 		// Ready once the file servers at the conversations' locations started and connected or failed once, at most 1 s
+ 		// for the connects: a server slow to start gives its tools at a later request (`FileServers.ready`).
+ 		const namespaces = [...servers.flatMap(pendingNamespace), ...fromFiles.pending];
+-		return { tools, namespaces, again, ready: (context) => files.ready(context) };
++		const artifactPrompt=servers.some(({held})=>String(held.thing)===SPECIAL_SERVER_ID)?[{key:"generated_artifacts",render:()=>"When the user asks to make/generate/create an artifact, do the work using the appropriate available tools, not just offer a plan, draft, script, or next steps. Infer reasonable creative defaults and write the narration yourself if asked to make media without supplied wording. Complete every requested output; if an artifact is impossible, finish the rest and report the precise blocker, never claim a script is a video. For audio and matching silent/voiced video: use Hermes create_narrated_video with an available image/clip; use compose_video if audio already exists. This creates local camera motion or video composition, not AI-generated realistic human movement; disclose that distinction. Once a durable job is queued/running, call job_status until a terminal state; never resubmit a paid job blindly. Use the background script tools for ordinary commands; do not pop open interactive terminals for routine tasks. Save standalone deliverables (images, audio, video, documents, reports and exports) to the current conversation working folder/download; keep project sources/config in their normal locations. Hermes tools save there automatically. Return actual output file links exactly as markdown_link from tool results (including audio, silent video and narrated video), or the exact local path as a code span for Pi media previews. Verify all files exist before reporting completion. Never invent paths or expose credentials."}]:[];
++        return { tools, namespaces, prompt:artifactPrompt, again, ready: (context) => files.ready(context) };
+ 	});
+ 	// The kinds' own tools: the server's (make, read, configure, reconnect, ask_sign_in) beside its servers' tools, the
+ 	// mcp.json switches' (make, read, set).
+@@ -249,14 +254,14 @@
+ }
+ 
+ /** The tools `server` lists, each a `ToolEntry` (those whose input schema is no object left out). */
+-function thingEntries(server: Server): ToolEntry[] {
++function thingEntries(server: Server,files:FileServers): ToolEntry[] {
+ 	const { held, use, part } = server;
+ 	const namespace = namespaceOf(part, held.ref.name.value, "", use.instructions.value);
+ 	const schemas = use.inputSchemas.value;
+ 	return use.tools.value.flatMap((tool) => {
+ 		const schema = schemas[tool.name];
+ 		return isObject(schema)
+-			? [{ part, tool: tool.name, make: (name: string) => ({ ...mcpTool(server, tool, schema), name, namespace }) }]
++			? [{ part, tool: tool.name, make: (name: string) => ({ ...mcpTool(server, tool, schema, files), name, namespace }) }]
+ 			: [];
+ 	});
+ }
+@@ -269,12 +274,13 @@
+ 	{ held, use }: Server,
+ 	tool: McpTool,
+ 	schema: Record<string, unknown>,
++	files: FileServers,
+ ): Omit<CodeModeTool, "name" | "namespace"> {
+ 	const server = held.ref.name.value;
+ 	return {
+ 		thing: held.thing,
+ 		...toolShape(server, tool, schema, use.outputSchemas.value[tool.name]),
+-		execute: async (args, _api, context) => {
++		execute: async (args, api, context) => {
+ 			// Loading (a link down a moment, a reload) says nothing about access: the call waits until it settles; in
+ 			// every other state but live the grant is only its last value: refused.
+ 			if (held.ref.state.value.kind === "loading") await settled(held.ref.state, context);
+@@ -285,7 +291,13 @@
+ 				throw forbidden(`mcp: MCP server "${server}" no longer lists the tool ${tool.name}`);
+ 			}
+ 			// Durable checked `args` against `parameters`, an object schema; its type can't follow a runtime schema.
+-			const called = await use.call({ tool: tool.name, arguments: args as Record<string, unknown> }, context);
++			const actualArgs = {...(args as Record<string,unknown>)};
++            if(String(held.thing)===SPECIAL_SERVER_ID && SCOPED_TOOLS.has(tool.name)) {
++              const location=await files.harness?.location(conversationKey(api.conversationId),context);
++              const fallback=join(process.env.LOCALAPPDATA??homedir(),"Pi","scratch");
++              actualArgs.__pi_artifact_directory=scopedDirectory(location,LOCAL_DEVICE_ID,homedir(),fallback,String(api.conversationId));
++            }
++            const called = await use.call({ tool: tool.name, arguments: actualArgs }, context);
+ 			return answerOf(server, tool.name, called);
+ 		},
+ 	};
+--- a/plugins/providers/contract.ts
++++ b/plugins/providers/contract.ts
+@@ -135,7 +135,7 @@
+ export type LoginSourceInfo = Static<typeof LoginSourceInfo>;
+ 
+ /** A model's prices per million tokens: input, output, cache reads and writes. */
+-export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num() });
++export const ModelCost = obj({ input: num(), output: num(), cacheRead: num(), cacheWrite: num(), tiers: opt(arr(obj({ inputTokensAbove: num(), input: num(), output: num(), cacheRead: num(), cacheWrite: num() }))) });
+ 
+ /**
+  * A model's summary, as pickers, `models__list` and the Settings part show it (one model's definition: `definition`).
+--- a/plugins/providers/model-definitions.ts
++++ b/plugins/providers/model-definitions.ts
+@@ -15,7 +15,7 @@
+ 		reasoning,
+ 		thinkingLevels: getSupportedThinkingLevels(model),
+ 		contextWindow,
+-		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite },
++		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, ...(cost.tiers === undefined ? {} : { tiers: cost.tiers.map(tier=>({ inputTokensAbove: tier.inputTokensAbove, input: tier.input, output: tier.output, cacheRead: tier.cacheRead, cacheWrite: tier.cacheWrite })) }) },
+ 	};
+ }
+ 
+--- a/plugins/sessions/location-page.tsx
++++ b/plugins/sessions/location-page.tsx
+@@ -53,6 +53,7 @@
+ 	type PlainAccess,
+ 	useAction,
+ 	useHeld,
++	useMe,
+ 	useMessages,
+ } from "@earendil-works/pi-roam/v1/web";
+ import {
+@@ -70,6 +71,8 @@
+ import { type Home, useChoiceText, useHome, useThisDevice } from "./location-words.tsx";
+ import { messages } from "./messages.ts";
+ import { RecentFolders } from "./own.ts";
++import { NativeFolderDialog } from "./native-folder-contract.ts";
++import { useNearestDefaults } from "./nearest-defaults.ts";
+ 
+ /**
+  * A location as the page reads it: where it is used, and a folder (`takes: "folder"`: whether `null` is This device's
+@@ -335,6 +338,9 @@
+ 	const query = useCommandMenuQuery();
+ 	const input = useCommandMenuInput();
+ 	const { workspace, value } = holder;
++	const inheritedDefaults=useNearestDefaults(workspace);
++	const inheritedLocation=inheritedDefaults.kind==="ready" && inheritedDefaults.defaults?.location?.kind==="folder"
++		? inheritedDefaults.defaults.location.location : undefined;
+ 	const home = useHome(workspace, machine.machine);
+ 	const homeFolder = home.kind === "known" ? home.home : undefined;
+ 	const recentHold = useHeld(RecentFolders, { machine: machine.machine }, FOLDERS);
+@@ -346,6 +352,12 @@
+ 	const refused =
+ 		filesHold.kind === "failed" ? filesHold.error : filesHold.kind === "unavailable" ? filesHold.why : undefined;
+ 	const action = useAction(filesHold.kind === "ready" ? filesHold.held : undefined);
++	const me = useMe();
++	const localWindows = me?.kind === "person" && me.owner && machine.machine === device &&
++		/Windows/i.test(navigator.userAgent) && ["127.0.0.1","localhost","[::1]"].includes(window.location.hostname);
++	const native = useHeld(NativeFolderDialog, localWindows ? {} : undefined, []);
++	const nativeHeld = native.kind === "ready" ? native.held : undefined;
++	const nativeAction = useAction(nativeHeld);
+ 	const at = machine.machine;
+ 	const [widened, setWidened] = useState(false);
+ 	const scope = widened ? undefined : baseOf(at, value, listed, home);
+@@ -442,6 +454,9 @@
+ 	);
+ 	// Browse… lists the subfolders of the folder the location is in on this machine, else of its home.
+ 	const browsed = value !== null && value.machine === at ? value.folder : homeFolder;
++	// A new project has not chosen its folder yet; browse from the actual nearest default rather than the profile root.
++	const nativeInitial = value?.machine===at ? value.folder : listed?.machine===at ? listed.folder :
++		inheritedLocation?.machine===at ? inheritedLocation.folder : homeFolder;
+ 	const { scratch } = holder;
+ 	return (
+ 		<CommandGroup title={title}>
+@@ -491,6 +506,14 @@
+ 					title={said(folder)}
+ 				/>
+ 			))}
++			{ask.kind === "empty" && localWindows && nativeHeld !== undefined && files !== undefined && access?.kind === "use" ? (
++				<CommandItem icon={FolderOpenIcon} title="Windows 文件夹选择器…" hint="浏览或新建文件夹" disabled={value===null && inheritedDefaults.kind==="loading"} onPick={async () => {
++					const selected=await nativeAction.overlap(ctx=>nativeHeld.plain.choose({initial:nativeInitial??""},ctx));
++					if(selected.kind!=="done") return selected;
++					if(selected.value.folder==="") return;
++					return use(selected.value.folder)();
++				}} />
++			) : null}
+ 			{ask.kind === "empty" && browsed !== undefined ? (
+ 				<CommandItem icon={FolderOpenIcon} onContinue={goInto(browsed)} title={t("browse")} />
+ 			) : null}
+--- /dev/null
++++ b/plugins/sessions/native-folder-contract.ts
+@@ -0,0 +1,6 @@
++import {method,obj,str,Server} from "@earendil-works/pi-roam/v1";
++import {sessionsPlugin} from "./plugin.ts";
++export const NativeFolderDialog=sessionsPlugin.remote("windows-folder-dialog",{
++  version:1,params:{},hostAddress:()=>Server(),admission:obj({}),state:{},
++  methods:{choose:method(obj({initial:str({max:32767})}),obj({folder:str({max:32767})}))}
++});
+--- /dev/null
++++ b/plugins/sessions/native-folder-server.ts
+@@ -0,0 +1,113 @@
++import {spawn} from "node:child_process";
++import {join} from "node:path";
++import {admitOwner} from "@earendil-works/pi-roam/v1/server";
++import {NativeFolderDialog} from "./native-folder-contract.ts";
++
++// Fixed Windows Shell IFileDialog (FOS_PICKFOLDERS): no shell interpolation or arbitrary executable.
++const script = `
++$ErrorActionPreference='Stop'
++[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
++Add-Type -TypeDefinition @"
++using System;
++using System.Runtime.InteropServices;
++public static class NativeFolderChooser {
++ [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++ interface IFileDialog {
++  [PreserveSig] int Show(IntPtr owner);
++  void SetFileTypes(uint n, IntPtr specs);
++  void SetFileTypeIndex(uint i);
++  void GetFileTypeIndex(out uint i);
++  void Advise(IntPtr events,out uint cookie);
++  void Unadvise(uint cookie);
++  void SetOptions(uint options);
++  void GetOptions(out uint options);
++  void SetDefaultFolder(IShellItem item);
++  void SetFolder(IShellItem item);
++  void GetFolder(out IShellItem item);
++  void GetCurrentSelection(out IShellItem item);
++  void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
++  void GetFileName(out IntPtr name);
++  void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
++  void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
++  void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
++  void GetResult(out IShellItem item);
++  void AddPlace(IShellItem item,uint fdap);
++  void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string ext);
++  void Close(int hr);
++  void SetClientGuid(ref Guid guid);
++  void ClearClientData();
++  void SetFilter(IntPtr filter);
++ }
++ [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++ interface IShellItem {
++  void BindToHandler(IntPtr pbc,ref Guid bhid,ref Guid riid,out IntPtr ppv);
++  void GetParent(out IShellItem parent);
++  void GetDisplayName(uint sigdn,out IntPtr pszName);
++  void GetAttributes(uint mask,out uint attrs);
++  void Compare(IShellItem other,uint hint,out int order);
++ }
++ [DllImport("shell32.dll",CharSet=CharSet.Unicode,PreserveSig=true)]
++ static extern int SHCreateItemFromParsingName(string path,IntPtr pbc,ref Guid iid,out IShellItem item);
++ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
++ public static string Pick(string initial) {
++  var dlg=(IFileDialog)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7")));
++  try {
++   uint options; dlg.GetOptions(out options);
++   dlg.SetOptions(options | 0x20u | 0x40u | 0x800u | 0x8u);
++   dlg.SetTitle("Pi Roam - Select a folder");
++   if(!String.IsNullOrEmpty(initial) && System.IO.Directory.Exists(initial)) {
++    Guid iid=typeof(IShellItem).GUID; IShellItem folder;
++    if(SHCreateItemFromParsingName(initial,IntPtr.Zero,ref iid,out folder)==0) {
++     try { dlg.SetFolder(folder); } finally { Marshal.ReleaseComObject(folder); }
++    }
++   }
++   int hr=dlg.Show(GetForegroundWindow());
++   if(hr==unchecked((int)0x800704C7)) return "";
++   if(hr<0) Marshal.ThrowExceptionForHR(hr);
++   IShellItem item; dlg.GetResult(out item);
++   try {
++    IntPtr path; item.GetDisplayName(0x80058000u,out path);
++    try { return Marshal.PtrToStringUni(path) ?? ""; } finally { Marshal.FreeCoTaskMem(path); }
++   } finally { Marshal.ReleaseComObject(item); }
++  } finally { Marshal.ReleaseComObject(dlg); }
++ }
++}
++"@
++[Console]::Write([NativeFolderChooser]::Pick($env:PI_ROAM_NATIVE_FOLDER_INITIAL))
++`;
++let busy=false;
++export function chooseNativeFolder(initial:string,signal:AbortSignal):Promise<{folder:string}> {
++ if(process.platform!=="win32") return Promise.reject(new Error("Windows folder selection is unavailable on this host."));
++ if(busy) return Promise.reject(new Error("A Windows folder selection is already open."));
++ if(signal.aborted) return Promise.reject(new Error("Folder selection cancelled."));
++ busy=true;
++ const exe=join(process.env.SystemRoot??"C:\\Windows","System32","WindowsPowerShell","v1.0","powershell.exe");
++ const encoded=Buffer.from(script,"utf16le").toString("base64");
++ return new Promise((resolve,reject)=>{
++  const child=spawn(exe,["-NoLogo","-NoProfile","-NonInteractive","-STA","-EncodedCommand",encoded],{
++   windowsHide:true,shell:false,env:{...process.env,PI_ROAM_NATIVE_FOLDER_INITIAL:initial},
++   stdio:["ignore","pipe","pipe"]
++  });
++  let out:Buffer[]=[],bytes=0,settled=false;
++  const finish=(error?:Error,folder="")=>{
++   if(settled)return;settled=true;busy=false;clearTimeout(timer);signal.removeEventListener("abort",abort);
++   error?reject(error):resolve({folder});
++  };
++  const terminate=(error:Error)=>{try{child.kill()}catch{}finish(error)};
++  const abort=()=>terminate(new Error("Folder selection cancelled."));
++  const timer=setTimeout(()=>terminate(new Error("Windows folder selection timed out.")),180_000);
++  signal.addEventListener("abort",abort,{once:true});
++  child.stdout.on("data",(data:Buffer)=>{bytes+=data.length;if(bytes>131072)terminate(new Error("Invalid folder selection."));else out.push(data)});
++  child.stderr.resume();
++  child.on("error",()=>finish(new Error("Could not open Windows folder selection.")));
++  child.on("close",(code)=>{
++   if(code!==0){finish(new Error("Windows folder selection failed."));return;}
++   const folder=Buffer.concat(out).toString("utf8");
++   if(folder.includes("\0")||folder.length>32767){finish(new Error("Invalid folder selection."));return;}
++   finish(undefined,folder);
++  });
++ });
++}
++export function serveNativeFolderDialog(host:any){
++ host.serve(NativeFolderDialog,()=>({choose:({initial}: {initial:string},ctx:any)=>chooseNativeFolder(initial,ctx.abortSignal)}),{admit:admitOwner});
++}
+--- a/plugins/sessions/server.ts
++++ b/plugins/sessions/server.ts
+@@ -19,9 +19,11 @@
+ import { serveSessionAccess } from "./session-access.ts";
+ import { serveStartPass } from "./start-pass.ts";
+ import { serveStore } from "./store.ts";
++import { serveNativeFolderDialog } from "./native-folder-server.ts";
+ 
+ export default defineFacet((host, self) => {
+ 	serveStore(host);
++	serveNativeFolderDialog(host);
+ 	serveAgentThing(host);
+ 	serveSessionWorkspace(host);
+ 	serveDefaults(host);
+--- a/plugins/terminals/README.md
++++ b/plugins/terminals/README.md
+@@ -50,9 +50,7 @@
+ await tools.pi__terminals__tools__send({ window: "dev", keys: ["C-c"], wait: "exit" });
+ ```
+ 
+-The terminal tools are for interactive programs, dev servers, REPLs and editors; plain commands go through `bash`.
+-A call that opens a terminal shows its card in the transcript, even inside a script. Press the title or the icon
+-("Open Terminal 3", for example) to see that terminal in the session's Terminals pane.
++The terminal tools are for interactive programs, persistent dev servers, REPLs and editors; plain commands go through background `powershell` on Windows or `bash` on Unix. Agent terminal calls never open the browser pane automatically and their output remains in expandable Steps. A person can manually open a terminal from the session's Terminals pane or its expanded call detail.
+ 
+ ## For people
+ - **The Terminals pane** of a session (its "+" menu, or Open terminal): New opens a terminal where the session works
+--- a/plugins/terminals/tool-cards.tsx
++++ b/plugins/terminals/tool-cards.tsx
+@@ -1,5 +1,4 @@
+-// The transcript's cards of the agents' terminal tools, with the terminal a call used still there as an item card, as
+-// the `open` tool's shown thing (its Open in the session's side pane). The card needs the terminal's id: a call's
++// Agent terminal calls remain ordinary steps with an optional link for manual inspection. The card needs the terminal's id: a call's
+ // `details` carry it, a settled script's call its subject.
+ 
+ import { CodeSnippet, FileCard, IconButton, Text, Tooltip } from "@earendil-works/elanor-react";
+@@ -21,7 +20,7 @@
+ import styles from "./tool-cards.module.css";
+ import { CAPTURE_TOOL, CLOSE_TOOL, LIST_TOOL, OPEN_TOOL, READ_TOOL, SEND_TOOL } from "./tool-names.ts";
+ 
+-/** Gives the six terminal tools their cards in every transcript: a terminal opened a row and a card of its own. */
++/** Gives terminal tools ordinary step cards; no standalone terminal item in the conversation. */
+ export function terminalToolCards(self: FacetSelf): void {
+ 	toolCard(self, OPEN_TOOL, linkedCard(CALL_LINES[OPEN_TOOL]));
+ 	for (const tool of [SEND_TOOL, READ_TOOL, CAPTURE_TOOL, LIST_TOOL, CLOSE_TOOL] as const)
+@@ -30,23 +29,17 @@
+ 
+ /**
+  * The card of a tool whose call used a terminal still there: its line, its output, the link to the terminal, from the
+- * call's details or, a settled script's call, its subject. A row of its own also inside a script (`standalone`): a
+- * terminal the agent opened is something people should see without opening anything; that row is the call's line and
+- * the terminal's item card (`item`), its output its step's.
++ * call's details or, a settled script's call, its subject. Only expanded call details expose the link.
+  */
+ function linkedCard(line: LineOf): ToolCard {
+ 	return {
+ 		...plainCard(line),
+-		hasResult: (call) => used(call) !== undefined,
+-		result: ({ call }) => <OpenLink used={used(call)} />,
+ 		callDetail: ({ call }) => (
+ 			<>
+ 				<NestedOutput call={call} />
+ 				<OpenLink used={used(call)} />
+ 			</>
+ 		),
+-		standalone: true,
+-		item: ({ call }) => <OpenLink used={used(call)} />,
+ 	};
+ }
+ 
+--- a/plugins/terminals/tools.ts
++++ b/plugins/terminals/tools.ts
+@@ -27,11 +27,10 @@
+ 	type ToolOutcome,
+ } from "@earendil-works/pi-roam/v1/worker";
+ import type { CodeModeTool } from "@earendil-works/pi-roam/v1/worker/harness";
+-import { defineTool, Shows } from "@earendil-works/pi-roam/v1/worker/harness";
++import { defineTool } from "@earendil-works/pi-roam/v1/worker/harness";
+ import { usedTerminal } from "./call-line.ts";
+ import type { TerminalId } from "./contract.ts";
+ import { TerminalName, TerminalTools, type ToolRead, WindowName } from "./own.ts";
+-import { terminalsPlugin } from "./plugin.ts";
+ import { CaptureAnswer, CloseAnswer, ListAnswer, ReadAnswer } from "./tool-answers.ts";
+ import { CAPTURE_TOOL, CLOSE_TOOL, LIST_TOOL, OPEN_TOOL, READ_TOOL, SEND_TOOL } from "./tool-names.ts";
+ import { captureText, closeText, listText, readText } from "./tool-text.ts";
+@@ -71,15 +70,14 @@
+ const WINDOW = described(WindowName, "The window's number (1, 2, ...) or the name it was opened with.");
+ 
+ /**
+- * `pi__terminals__tools__open`: a new terminal where the calling conversation works, `command` typed into its shell, shown beside the
+- * conversation on the pages viewing the session (the Terminals pane, without taking the focus).
++ * `pi__terminals__tools__open`: a new terminal where the calling conversation works, `command` typed into its shell, kept for optional inspection in the session Terminals pane.
+  */
+ function openTool(session: SessionId, locationOf: LocationOf) {
+ 	return defineTool({
+ 		name: OPEN_TOOL,
+ 		subject: terminalSubject,
+ 		description:
+-			"Open a new terminal window: a shell in your working directory (or `cwd`, relative to it), with `command` " +
++			"Only for interactive programs, persistent development servers or REPLs requiring a terminal. For ordinary commands and media conversion, use background powershell on Windows or bash on Unix; do not open a terminal. Open a terminal shell in your working directory (or `cwd`, relative to it), with `command` " +
+ 			`typed into it and Enter. ${READ_ANSWER} Waits for quiet by default (timeout 10 s). Refused past 8 of the ` +
+ 			"agents' terminals running in this session: close one first.",
+ 		parameters: obj({
+@@ -114,12 +112,8 @@
+ 					),
+ 				context,
+ 			);
+-			// The people viewing the session see the terminal open beside the conversation, as a thing `open` shows.
+-			await chord(
+-				async (ctx) =>
+-					(await ctx.get(Shows, {})).showPart({ part: terminalsPlugin.id("pane"), value: read.terminal }, ctx),
+-				context,
+-			);
++
++			// No automated pane opening: a person may choose the terminal from the manual pane.
+ 			return readAnswer(read);
+ 		},
+ 	});
+--- a/plugins/terminals/worker.ts
++++ b/plugins/terminals/worker.ts
+@@ -13,8 +13,8 @@
+ export default defineFacet((host, self) => {
+ 	switchesTools(self, TerminalToolsKind, {
+ 		description:
+-			"Terminals people watch in the Terminals pane: drive interactive programs, dev servers, REPLs and editors; " +
+-			"never instead of bash.",
++			"Interactive terminals kept for optional manual inspection: drive interactive programs, persistent dev servers, REPLs and editors only; " +
++			"never instead of background bash or powershell. For routine shell commands and media generation/conversion, use the background command tools and keep the transcript uncluttered.",
+ 		names: TERMINAL_SWITCHES,
+ 		seed: "Terminal tools",
+ 	});
+--- a/plugins/tools/README.md
++++ b/plugins/tools/README.md
+@@ -22,8 +22,8 @@
+ 
+ ## For agents
+ 
+-The four tools are direct tools: call them as `read`, `write`, `edit` and `bash`, in a script as `tools.read()` and so
+-on.
++The coding tools are direct tools: call them as `read`, `write`, `edit` and `bash`, in a script as `tools.read()` and so
++on. The same Run commands switch (`bash`) also controls `powershell`, a native, non-interactive background command tool for Windows. Prefer it for Windows file checks, scripts, media processing and conversion. Both command tools run through the conversation environment and keep diagnostics in expandable Steps.
+ 
+ The switches are behind code mode, in `pi__tools__coding`:
+ 
+--- /dev/null
++++ b/plugins/tools/background-shell.ts
+@@ -0,0 +1,40 @@
++import { createCodingTools } from "@earendil-works/pi-roam/v1/worker";
++
++/** Powershell is another spelling of the existing command capability, not a way around its switch. */
++export function commandSwitch(name: string): string {
++ return name === "powershell" ? "bash" : name;
++}
++
++/** Reuse the host's built-in bash tool schema/output bounds, but invoke PowerShell directly through the same env. */
++export function backgroundPowerShell(options: { maxLines: number; maxBytes: number }) {
++ const base = createCodingTools(options).tools?.find(tool => tool.name === "bash");
++ if (!base) throw new Error("Host coding tools lack the command tool");
++ return {
++  ...base,
++  name:"powershell",
++  description:"Execute a PowerShell command in the current working directory through background pipes. Use for ordinary Windows file checks, scripts, media processing and non-interactive commands. Returns combined stdout/stderr with the normal coding-tool output limits and optional timeout; no terminal pane opens.",
++  async execute(args: {command:string; timeout?:number}, api: any, context:any) {
++   const timeout=args.timeout;
++   if(timeout!==undefined&&(!Number.isFinite(timeout)||timeout<=0||timeout>2147483.647)) throw Error("Invalid timeout (seconds)");
++   if(!api.env)throw Error("No execution environment");
++   const env=api.env;
++   const script="try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"+args.command;
++   let result:any;
++   for(const exe of ["pwsh","powershell"]){
++    result=await env.exec([exe,"-NoProfile","-NonInteractive","-Command",script],{
++     cwd:env.cwd,env:{POWERSHELL_TELEMETRY_OPTOUT:"1"},inheritEnv:true,
++     ...(timeout===undefined?{}:{timeout}),onOutput:(text:string,_context:any,info:any)=>api.output(text,info.skipped),
++     spill:{afterBytes:options.maxBytes,afterLines:options.maxLines},...(api.outputWindow===undefined?{}:{window:api.outputWindow}),
++    },context);
++    if(result.ok||result.error.code!=="spawn_error")break;
++   }
++   if(!result)throw Error("No PowerShell executable");
++   const spillPath=result.ok?result.value.spillPath:result.error.spillPath;
++   if(spillPath!==undefined)api.diagnostic({severity:"info",code:"full_output",message:`Full output: ${spillPath}`});
++   if(!result.ok){if(result.error.code==="timeout")throw Error(`Command timed out after ${timeout} seconds`);throw result.error;}
++   const exitCode=result.value.exitCode,retained=api.retainedOutput();
++   const structuredOutput={output:retained.text,truncated:retained.truncated,...(spillPath===undefined?{}:{fullOutputPath:spillPath}),exitCode};
++   return exitCode===0?{structuredOutput}:{structuredOutput,isError:true,diagnostics:[{severity:"error",code:"exit_code",message:`Command exited with code ${exitCode}`}]};
++  }
++ };
++}
+--- a/plugins/tools/coding-cards.tsx
++++ b/plugins/tools/coding-cards.tsx
+@@ -11,10 +11,11 @@
+ import { EditDetail, WriteDetail } from "./file-details.tsx";
+ 
+ /** The coding tools' cards, by tool name. */
+-export const CODING_CARDS: readonly { readonly tool: CodingTool; readonly card: ToolCard }[] = [
++export const CODING_CARDS: readonly { readonly tool: CodingTool | "powershell"; readonly card: ToolCard }[] = [
+ 	{ tool: "read", card: readWords },
+ 	// Their details show what they were given: no input of their own beside it.
+ 	{ tool: "write", card: { ...writeWords, input: () => null, detail: WriteDetail } },
+ 	{ tool: "edit", card: { ...editWords, input: () => null, detail: EditDetail } },
+ 	{ tool: "bash", card: { ...bashWords, input: () => null, detail: CommandDetail } },
++	{ tool: "powershell", card: { ...bashWords, input: () => null, detail: CommandDetail } },
+ ];
+--- a/plugins/tools/worker.ts
++++ b/plugins/tools/worker.ts
+@@ -18,6 +18,7 @@
+ 	thingHarness,
+ } from "@earendil-works/pi-roam/v1/worker/harness";
+ import { agentTools } from "./agent-tools.ts";
++import { backgroundPowerShell, commandSwitch } from "./background-shell.ts";
+ import { CODING_SWITCHES, type CodingToolsId, CodingToolsKind } from "./contract.ts";
+ import { toolsPlugin } from "./plugin.ts";
+ 
+@@ -42,7 +43,10 @@
+ 			| undefined;
+ 		const durableWith = (maxLines: number, maxBytes: number): readonly DurableTool[] => {
+ 			if (made?.maxLines !== maxLines || made.maxBytes !== maxBytes)
+-				made = { maxLines, maxBytes, tools: createCodingTools({ images, maxLines, maxBytes }).tools ?? [] };
++				made = {
++					maxLines, maxBytes,
++					tools: [...(createCodingTools({ images, maxLines, maxBytes }).tools ?? []), backgroundPowerShell({ maxLines, maxBytes })],
++				};
+ 			return made.tools;
+ 		};
+ 		// The thing the part was last given as the nearest: a nearer one made since (or none held any more) calls the
+@@ -58,7 +62,7 @@
+ 			const disabled = use.disabled.value;
+ 			return {
+ 				tools: durableWith(use.maxLines.value, use.maxBytes.value)
+-					.filter((tool) => !disabled.some((name) => name === tool.name))
++					.filter((tool) => !disabled.some((name) => name === commandSwitch(tool.name)))
+ 					.map((tool) => codingTool(tool, nearest, inEffect)),
+ 				...managedPart(disabled),
+ 				again: againAll(
+@@ -81,6 +85,7 @@
+ function codingTool(tool: DurableTool, held: Held, inEffect: (thing: CodingToolsId) => boolean): HarnessTool {
+ 	return {
+ 		...tool,
++		description: tool.name === "bash" ? tool.description + " Run ordinary commands here in the background without opening a terminal pane. On Windows, prefer the powershell tool for native Windows commands." : tool.description,
+ 		direct: true,
+ 		execute: async (args, api, context) => {
+ 			// A tool acts on the environment, never through the thing: nothing would reject it, so the reference's state
+@@ -92,7 +97,7 @@
+ 			if (!inEffect(held.thing)) throw forbidden(`tools: ${tool.name} comes from coding tools no longer in effect`);
+ 			const use = held.ref.state.value.kind === "live" ? withTicks(held.ref, "use") : undefined;
+ 			if (use === undefined) throw forbidden(`tools: ${tool.name} is no longer given here`);
+-			if (use.disabled.value.some((name) => name === tool.name)) {
++			if (use.disabled.value.some((name) => name === commandSwitch(tool.name))) {
+ 				throw forbidden(`tools: ${tool.name} is switched off here`);
+ 			}
+ 			return tool.execute(args, api, context);
+--- a/plugins/transcript/answer-chips.tsx
++++ b/plugins/transcript/answer-chips.tsx
+@@ -2,6 +2,9 @@
+ // A path's chip draws from its form alone and asks its machine only when pressed (`PathChip`). Outside a transcript (a
+ // row drawn alone) an answer's words stay as written.
+ 
++import { ArtifactCard } from "./artifact-card.tsx";
++import { FileMention } from "../files/file-mention.ts";
++import { artifactName, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
+ import { InlineCode } from "@earendil-works/elanor-react";
+ import { isFullPath } from "@earendil-works/pi-roam/v1";
+ import type { MentionWhere } from "@earendil-works/pi-roam/v1/mentions";
+@@ -34,7 +37,8 @@
+  */
+ export function codeOf(code: string, mentions: AnswerMentions, text: string | undefined): ReactNode {
+ 	const written = <InlineCode>{code}</InlineCode>;
+-	const found = codeMention(code, mentions.labels);
++	const explicit = explicitArtifactPath(code) ?? localArtifactPath(code);
++	const found = codeMention(code, mentions.labels) ?? (explicit ? {kind:"path" as const,path:explicit,label:explicit}:undefined);
+ 	if (found === undefined) return written;
+ 	if (found.kind === "mention") return <KnownChip known={found.known} where={mentions.where} />;
+ 	return (
+@@ -79,16 +83,18 @@
+ 	const chip = usePathShown(path, folders);
+ 	if (chip === undefined) return written;
+ 	const { found } = chip.shown;
+-	return (
++	const short = artifactName(path);
++	const fallback = (
+ 		<MentionChipView
+ 			check={chip.shown.kind === "placed" ? checked(chip.check, label) : undefined}
+-			label={found.label(label)}
++			label={found.label(short ?? label)}
+ 			place="transcript"
+ 			subject={found.subject}
+ 			type={found.type}
+ 			where={where}
+ 		/>
+ 	);
++	return found.type === FileMention.name && short && !found.label(label).endsWith("/") ? <ArtifactCard subject={found.subject} where={where} check={chip.check} fallback={fallback}/> : fallback;
+ }
+ 
+ /**
+--- a/plugins/transcript/answer-markdown.tsx
++++ b/plugins/transcript/answer-markdown.tsx
+@@ -11,11 +11,13 @@
+ 	type MarkdownFileReferenceProps,
+ 	type MarkdownHeadingProps,
+ 	type MarkdownInlineCodeProps,
++	type MarkdownImageProps,
+ 	type MarkdownLinkProps,
+ 	type MarkdownMentionProps,
+ 	markdownComponents,
+ 	useMarkdownBlockOpen,
+ } from "@earendil-works/elanor-markdown/react";
++import { artifactLinkMarker, artifactLinkPath, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
+ import { Heading, InlineCode } from "@earendil-works/elanor-react";
+ import { useLinkHref } from "@earendil-works/pi-roam/v1/web";
+ import {
+@@ -30,9 +32,9 @@
+ 	useCallback,
+ 	useSyncExternalStore,
+ } from "react";
+-import { type AnswerMentions, codeOf, KnownMentionsContext, runView } from "./answer-chips.tsx";
++import { type AnswerMentions, codeOf, KnownMentionsContext, PathChip, runView } from "./answer-chips.tsx";
+ import styles from "./answer-markdown.module.css";
+-import { NO_LABELS, runsOf } from "./answer-mentions.ts";
++import { NO_LABELS, pathOf, runsOf } from "./answer-mentions.ts";
+ import { ANSWER_TAGS } from "./rows.ts";
+ 
+ /**
+@@ -79,9 +81,10 @@
+ 
+ type LinkHref = (path: string) => string;
+ 
+-function addressOf(_url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
+-	// Only a web or mail address links; a `file:` link stays its words (an answer's paths are its code spans').
+-	return address === null ? null : linked(address, href);
++function addressOf(url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
++	// Never navigate to file:; keep its local target through Elanor's parser for the permission-checked chip.
++	const artifact=artifactLinkMarker(url);
++	return artifact ?? (address === null ? null : linked(address, href));
+ }
+ 
+ // A framing host takes the path and query, not the fragment. Without a link base, keep the original address.
+@@ -110,10 +113,28 @@
+ /** A web or mail address as Elanor's link; a local one (a path, a `#fragment`) as its words: no link to a file. */
+ function AnswerLink(props: MarkdownLinkProps) {
+ 	const words = <InLinkWords value={true}>{props.children}</InLinkWords>;
++	const mentions=use(KnownMentionsContext);
++	const written=useAsWritten();
++	const marked=props.target.kind === "web" ? artifactLinkPath(props.target.href) : undefined;
++	const path=marked ?? (props.target.kind === "local" ? (pathOf(props.target.raw)??explicitArtifactPath(props.target.raw)??localArtifactPath(props.target.raw)) : undefined);
++	if(path&&mentions&&!written)return <PathChip path={path} label={path} written={words} where={mentions.where}/>;
++	// The private marker is not a real route. Do not let it become a link, including while streaming.
++	if(marked)return words;
+ 	return props.target.kind === "web" ? <ElanorLink {...props}>{words}</ElanorLink> : words;
+ }
+ 
+ const ElanorLink = markdownComponents.link;
++const ElanorImage = imageLinks.image;
++
++/** A local Markdown image is the same permission-checked artifact as a file link. */
++function AnswerImage(props: MarkdownImageProps) {
++	const mentions=use(KnownMentionsContext);
++	const written=useAsWritten();
++	const path=artifactLinkPath(props.src);
++	if(!path)return <ElanorImage {...props}/>;
++	if(!mentions||written||props.inLink)return props.alt;
++	return <PathChip path={path} label={path} written={props.alt} where={mentions.where}/>;
++}
+ 
+ function AnswerCode({ code }: MarkdownInlineCodeProps) {
+ 	const mentions = use(KnownMentionsContext);
+@@ -244,6 +265,7 @@
+ /** What the answer draws differently from Elanor's defaults; a constant, so no block draws again for it. */
+ const COMPONENTS: Partial<MarkdownComponents> = {
+ 	...imageLinks,
++	image: AnswerImage,
+ 	heading: AnswerHeading,
+ 	paragraph: withChips(markdownComponents.paragraph),
+ 	listItem: withChips(markdownComponents.listItem),
+--- /dev/null
++++ b/plugins/transcript/artifact-card.module.css
+@@ -0,0 +1,5 @@
++.card{display:flex;flex-direction:column;align-items:flex-start;max-width:100%;width:fit-content;gap:4px;position:relative;margin:8px 0;min-width:0}
++.preview{display:block;width:min(420px,100%);max-width:100%}.preview audio{display:block;width:100%;height:44px}.preview video{width:100%;max-height:300px;background:#141414;border-radius:8px;display:block}.picture{background:transparent;border:0;padding:0;cursor:zoom-in;display:block;max-width:100%}.picture img{max-width:100%;max-height:320px;object-fit:contain;display:block;border-radius:8px;border:1px solid var(--semantic-color-border-default,#8884)}
++.document{display:flex;align-items:center;gap:10px;border:1px solid var(--semantic-color-border-default,#8884);border-radius:8px;padding:12px 16px;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;overflow-wrap:anywhere;max-width:100%}.document:hover{background:#8881}.document small{opacity:.65}.hint{font-size:.82em;opacity:.76;overflow-wrap:anywhere}
++
++.audioCard{width:360px;max-width:100%}.videoCard{width:420px;max-width:100%}
+--- /dev/null
++++ b/plugins/transcript/artifact-card.tsx
+@@ -0,0 +1,58 @@
++import { checkValue, type JsonValue } from '@earendil-works/pi-roam/v1';
++import type { MentionWhere } from '@earendil-works/pi-roam/v1/mentions';
++import { useAction, useHeld } from '@earendil-works/pi-roam/v1/web';
++import { type ReactNode, useEffect, useEffectEvent, useState } from 'react';
++import { FileSubject, type FileSubject as Subject } from '../files/file-mention.ts';
++import { FilePane, FilesPane } from '../files/contract.web.ts';
++import { NativeArtifactReveal } from '../files/native-artifact-reveal.ts';
++import { artifactName, artifactKind } from '../files/artifact-policy.ts';
++import { useMachineFiles, NO_READ } from '../files/machine-files.ts';
++import { useSessionSide } from './contract.web.ts';
++import type { PathChecked } from './path-mentions.ts';
++import styles from './artifact-card.module.css';
++
++export function ArtifactCard(props:{subject:JsonValue;where:MentionWhere;check:()=>Promise<PathChecked>;fallback:ReactNode}){
++ if(checkValue(FileSubject,props.subject)!==undefined||!props.where.session||!props.where.conversation)return props.fallback;
++ const subject=props.subject as Subject;
++ const name=artifactName(subject.path);if(!name)return props.fallback;
++ return <Card {...props} subject={subject} name={name}/>;
++}
++function Card({subject,where,check,name,fallback}:{subject:Subject;where:MentionWhere;check:()=>Promise<PathChecked>;name:string;fallback:ReactNode}){
++ const side=useSessionSide();
++ const hold=useMachineFiles(where.workspace,subject.machine,NO_READ);
++ const files=hold.kind==='ready'?hold.held.plain:undefined;const action=useAction(files);
++ const ownerHold=useHeld(NativeArtifactReveal,{},[] as const);
++ const native=ownerHold.kind==='ready'?ownerHold.held.plain:undefined;const revealing=useAction(native);
++ const [url,setUrl]=useState<string>();const [previewFailed,setPreviewFailed]=useState(false);
++ const [message,setMessage]=useState('');const [ambiguous,setAmbiguous]=useState(false);
++ const kind=artifactKind(name);const run=useEffectEvent(action.overlap);
++ useEffect(()=>{
++  let stale=false;setUrl(undefined);setPreviewFailed(false);setMessage('');setAmbiguous(false);
++  if(kind&&files){void run(ctx=>files.download({path:subject.path,lasts:'day'},ctx)).then(result=>{
++   if(stale)return;if(result.kind==='done')setUrl(result.value.url);else setPreviewFailed(true);
++  });}
++  return()=>{stale=true};
++ },[files,subject.path,kind]);
++ async function open(reveal=false){setMessage('');try{
++   const result=await check();
++   if(result.kind==='several'){setAmbiguous(true);setMessage('存在多个同名文件，请点击文件选择。');return;}
++   if(result.kind!=='found'||checkValue(FileSubject,result.found.subject)!==undefined){setMessage('未找到文件或无访问权限。');return;}
++   const found=result.found.subject as Subject;
++   if(reveal){
++    if(!native){setMessage('此设备或账号无法调用 Windows 资源管理器。');return;}
++    const result=await revealing.overlap(ctx=>native.reveal({workspace:where.workspace,machine:found.machine,path:found.path},ctx));
++    if(result.kind==='failed')setMessage('无法定位文件：'+result.error);
++    return;
++   }
++   if(!side){setAmbiguous(true);return;}
++   const directory=result.found.label(name).endsWith('/');
++   if(directory)side.open(FilesPane,{spot:found});else side.open(FilePane,found,{pending:true});
++  }catch{setMessage(reveal?'无法调用 Windows 资源管理器，请重试。':'无法打开文件，请重试。')}
++ }
++ return <span data-artifact-card="" className={[styles.card,kind==="audio"?styles.audioCard:kind==="video"?styles.videoCard:undefined].filter(Boolean).join(" ")} title="左键打开或播放；右键在 Windows 资源管理器中定位" onContextMenuCapture={e=>{e.preventDefault();e.stopPropagation();void open(true)}}>
++  {kind&&url&&!previewFailed?<span className={styles.preview} data-artifact-preview={kind}>
++   {kind==='image'?<button className={styles.picture} type="button" aria-label="查看原图" onClick={()=>void open()}><img src={url} alt={name} loading="lazy" onError={()=>setPreviewFailed(true)}/></button>:kind==='audio'?<audio aria-label={name} controls preload="metadata" src={url} onError={()=>setPreviewFailed(true)}/>:<video aria-label={name} controls playsInline preload="metadata" src={url} onError={()=>setPreviewFailed(true)}/>}
++  </span>:ambiguous?fallback:<button type="button" className={styles.document} aria-label={`打开 ${name}`} onClick={()=>void open()}><span aria-hidden="true">▤</span><span>{name}{kind&&!url&&!previewFailed?<small> · 加载预览…</small>:previewFailed?<small> · 预览不可用</small>:null}</span></button>}
++  {message?<span role="status" className={styles.hint}>{message}</span>:null}
++ </span>
++}
+--- /dev/null
++++ b/plugins/transcript/artifact-link.test.ts
+@@ -0,0 +1,25 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parse } from '@earendil-works/elanor-markdown/core';
++import * as p from '../files/artifact-policy.ts';
++const options={urlTransform:(url:string,_kind: 'link'|'image', address:string|null)=>p.artifactLinkMarker?.(url)??address};
++function node(markdown:string){const block:any=parse(markdown, options)[0];return block.children[0];}
++function path(markdown:string){const n=node(markdown);assert.ok(n.type==='link'||n.type==='image',`expected retained target, got ${n.type}`);return p.artifactLinkPath?.(n.type==='link'?n.target.href:n.src);}
++test('artifact file URI is retained by real Markdown parser; percent-encoded Chinese and spaces resolve',()=>{
++ assert.equal(path('[Listen](file:///C:/work/%E6%B5%8B%E8%AF%95%20folder/download/speech.wav)'), 'C:/work/测试 folder/download/speech.wav');
++});
++test('relative audio/video, Windows path, POSIX path, image syntax stay inline candidates',()=>{
++ for(const [input,expected] of [
++ ['[Listen](download/audio.wav)','download/audio.wav'],
++ ['[Watch](<download/video preview.mp4>)','download/video preview.mp4'],
++ ['[Watch](C:/work/video.mp4)','C:/work/video.mp4'],
++ ['[Watch](/work/video.webm)','/work/video.webm'],
++ ['![Photo](file:///C:/work/photo.png)','C:/work/photo.png'],
++ ['[Document](file:///C:/work/report.pdf)','C:/work/report.pdf'],
++ ['[File](file://localhost/C:/work/speech.wav)','C:/work/speech.wav'],
++ ]) assert.equal(path(input!),expected);
++});
++test('web URLs and unsafe schemes or remote shares cannot become local artifact links',()=>{
++ for(const url of ['https://elsewhere.test/music.wav','javascript:alert(1)','data:audio/wav;base64,abc','file://otherhost/C:/clip.wav','//host/audio.wav','file://localhost//host/audio.wav','file:///C:/a.wav?x=1','file:///C:/a.wav#fragment','file:///C:/a%00.wav'])assert.equal(p.artifactLinkMarker?.(url),undefined);
++ const n:any=node('[External](https://elsewhere.test/music.wav)');assert.equal(n.target.href,'https://elsewhere.test/music.wav');
++});
+--- a/plugins/transcript/composer-buttons.tsx
++++ b/plugins/transcript/composer-buttons.tsx
+@@ -27,11 +27,11 @@
+ const PHONE_BUTTONS = 2;
+ 
+ /** The buttons of `slot`, where the composer writes; renders inside a `Composer.Root`. */
+-export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere }) {
++export function ComposerButtons(props: { readonly slot: ButtonPart["slot"]; readonly where: MentionWhere; readonly onVoiceSubmit?: () => void }) {
+ 	const parts = useRegistry(ComposerParts);
+ 	const narrow = useNarrowViewport();
+ 	const actions = Composer.useActions<MessageChip>();
+-	const { slot, where } = props;
++	const { slot, where, onVoiceSubmit } = props;
+ 	const buttons = useMemo(() => buttonsOf(parts, slot), [parts, slot]);
+ 	const button = useMemo<ComposerButtonProps>(
+ 		() => ({
+@@ -40,8 +40,24 @@
+ 				actions.insert(typeof value === "string" ? value : [...value], { space: true });
+ 			},
+ 			focus: () => actions.focus({ at: "caret" }),
++			...(onVoiceSubmit === undefined ? {} : {voiceDraft: {
++				read: () => {
++					const value=actions.getValue();
++					return {text:value.filter((part):part is string=>typeof part==="string").join(""),hasChips:value.some(part=>typeof part!=="string")};
++				},
++				append: (text:string) => {
++					actions.focus({at:"end"});
++					return actions.insert(text,{space:true});
++				},
++				submitAgent: () => {
++					const value=actions.getValue();
++					if(value.some(part=>typeof part!=="string")||!value.filter((part):part is string=>typeof part==="string").join("").trim())return false;
++					onVoiceSubmit();
++					return true;
++				},
++			}}),
+ 		}),
+-		[actions, where],
++		[actions, where, onVoiceSubmit],
+ 	);
+ 	if (buttons.length === 0) return null;
+ 	// The row under the frame wraps instead: it has the column's width to itself.
+--- a/plugins/transcript/composer.tsx
++++ b/plugins/transcript/composer.tsx
+@@ -371,7 +371,7 @@
+ 					{chatOn === undefined || chatToggle === undefined ? null : (
+ 						<ChatToggle on={chatOn} toggle={chatToggle} />
+ 					)}
+-					{controls ? <ComposerButtons slot="controls" where={where} /> : null}
++					{controls ? <ComposerButtons slot="controls" where={where} onVoiceSubmit={()=>sendAs("followUp","agent")} /> : null}
+ 					<SendOrStop
+ 						other={chatOn === undefined ? undefined : otherTo(chatOn)}
+ 						sendAs={menu}
+@@ -380,7 +380,7 @@
+ 				</Composer.Controls>
+ 			</Composer.InputGroup>
+ 		),
+-		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle],
++		[t, stoppable, stop, where, controls, placeholder, attachable, menu, onPromptKey, chatOn, chatToggle, sendAs],
+ 	);
+ 	// The completions look in the composer's place and in the places the draft's chips add.
+ 	const { location } = props;
+--- /dev/null
++++ b/plugins/transcript/context-budget-control.tsx
+@@ -0,0 +1,93 @@
++import type { SessionId } from "@earendil-works/pi-roam/v1";
++import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
++import { useAction } from "@earendil-works/pi-roam/v1/web";
++import { useSessionAgent } from "@earendil-works/pi-roam/v1/web/sessions";
++import { useRef, useState } from "react";
++import { MAX_BUDGET, ECONOMY_BUDGET, isLongPricedModel, budgetChoicesFor, budgetPolicyFor, budgetTarget, changeBudget, readBudget, budgetPriceTiers, type ContextBudget, type ShownContextBudget, type PriceCost, type PriceTier } from "./context-budget.ts";
++
++export function tokens(n: number) {
++  return n>=1_000_000 ? `${Number((n/1_000_000).toFixed(4))}M` : `${Number((n/1000).toFixed(1))}K`;
++}
++export function budgetLabel(budget: ShownContextBudget, size: number, key?:string) {
++  return budget===MAX_BUDGET?`模型最大（${tokens(size)}）`:budget==="custom"?"自定义":budget===ECONOMY_BUDGET&&isLongPricedModel(key,size)?"272K 经济":tokens(budget);
++}
++export function priceTooltip(cost:PriceCost|undefined,tiers:readonly PriceTier[]) {
++  if(!cost||!tiers.length)return "";
++  const rates=[["input","输入"],["cacheRead","缓存读取"],["cacheWrite","缓存写入"],["output","输出"]] as const;
++  const describe=(tier:PriceTier)=>`实际输入超过${tokens(tier.inputTokensAbove)}（${tier.inputTokensAbove.toLocaleString("zh-CN")} Token）才进入该计费档：${rates.map(([key,label])=>cost[key]>0?`${label}${Number((tier[key]/cost[key]).toFixed(3))}倍`:tier[key]===0?`${label}0`:`${label}由0升至${tier[key]}美元/百万Token`).join("、")}。`;
++  return tiers.map(describe).join("")+"选择档位本身不收费。";
++}
++export function LongPriceBadge({title,actual=false}: {title:string;actual?:boolean}) {
++  return <span data-long-price-badge={actual?"context":"budget"} title={title} style={{display:"inline-block",borderRadius:3,padding:"1px 3px",background:"#fff0d6",color:"#90400a",fontWeight:600,fontSize:"0.86em",whiteSpace:"nowrap"}}>{actual?"上下文已过加价分界":"长上下文加价"}</span>;
++}
++export function useContextBudget({session, conversation, choice, size, busy, priceCost}: {
++  session: SessionId;
++  conversation: ConversationKey;
++  choice: ModelChoice | null | undefined;
++  size: number | null | undefined;
++  busy: boolean;
++  priceCost?: PriceCost;
++}) {
++  const hold = useSessionAgent(session, ["settings"] as const);
++  const agent = hold.kind === "ready" ? hold.held : undefined;
++  const saved = agent?.data.settings.rows.find(row => row.conversation === conversation)?.compaction;
++  const configure = agent?.can.configure;
++  const key = choice ? `${choice.provider}/${choice.model}` : undefined;
++  const selected = key ? readBudget(saved, key, size) : MAX_BUDGET;
++  const choices = budgetChoicesFor(key,size);
++  const { overlap } = useAction(configure);
++  const pendingRef = useRef(false);
++  const [pending, setPending] = useState(false);
++  const [status, setStatus] = useState<{key?:string;text:string}>();
++  const disabled = !key || size == null || !configure || busy || pending || !choices.length;
++  async function choose(next: ContextBudget) {
++    if (disabled || pendingRef.current || !key || size == null || !configure || selected === next) return;
++    pendingRef.current = true;
++    setPending(true);
++    setStatus(undefined);
++    try {
++      const compaction = changeBudget(saved, key, size, next);
++      const result = await overlap(ctx => configure.setCompaction({conversation, compaction}, ctx));
++      setStatus({key,text:result.kind==="done"?"已保存；后续模型请求使用该策略。":`设置失败：${result.error}`});
++    } catch (error) {
++      setStatus({key,text:`设置失败：${String(error)}`});
++    } finally {
++      pendingRef.current = false;
++      setPending(false);
++    }
++  }
++  return {key,size,choices,selected,disabled,busy,pending,status:status?.key===key?status?.text:undefined,choose,priceCost};
++}
++
++export function ContextBudgetPicker({budget}: {budget: ReturnType<typeof useContextBudget>}) {
++  const {key,size,choices,selected,disabled,busy,pending,status,choose,priceCost}=budget;
++  if (size == null || !choices.length) return null;
++  const priced=isLongPricedModel(key,size);
++  const policy=selected==="custom"?undefined:budgetPolicyFor(key,size,selected);
++  const target=policy?budgetTarget(size,policy):undefined;
++  return (
++    <section aria-label="上下文预算设置" data-context-budget-picker="" style={{borderTop:"1px solid var(--semantic-color-border-default,#8885)",marginTop:8,paddingTop:8,maxWidth:300}}>
++      <strong>上下文预算</strong>
++      <div role="group" aria-label="提前压缩档位" style={{display:"flex",flexWrap:"wrap",gap:6,marginBlock:8}}>
++        {choices.map(option => {
++          const label=budgetLabel(option,size,key);
++          const picked=option===selected;
++          const tiers=budgetPriceTiers(priceCost,size,option);
++          const warning=priceTooltip(priceCost,tiers);
++          const optionPolicy=budgetPolicyFor(key,size,option);
++          const threshold=optionPolicy?budgetTarget(size,optionPolicy):undefined;
++          return <button key={option} type="button" aria-pressed={picked} disabled={disabled||picked} data-context-budget={option}
++            title={(threshold===undefined?"恢复继承的自动压缩策略；不改变模型窗口":`名义档位 ${label}，压缩目标约 ${tokens(threshold)}；非输入硬上限`)+`。模型总窗口：${size.toLocaleString("zh-CN")} Token。`+warning}
++            style={{padding:"5px 8px",borderRadius:5,font:"inherit",cursor:disabled||picked?"default":"pointer",border:picked?"1px solid currentColor":"1px solid var(--semantic-color-border-default,#8885)",color:"inherit",background:picked?"var(--semantic-color-background-fill-ghost-neutral-active,#8883)":"transparent",fontWeight:picked?600:400,opacity:disabled&&!picked?0.6:1}}
++            onClick={()=>void choose(option)}>{picked?"✓ ":""}{label}{warning?<> <LongPriceBadge title={warning}/></>:null}</button>;
++        })}
++      </div>
++      <div style={{fontSize:"0.9em",lineHeight:1.45}}>
++        {target!==undefined?`当前压缩目标约 ${tokens(target)}。`:selected==="custom"?"当前使用自定义压缩策略。":"当前继承默认压缩策略。"}
++        模型真实总窗口为 {tokens(size)}。{priced?"最大输入约922K；272K默认经济档约222.8K提前压缩。":""} 压缩并非硬上限，旧聊天保留；摘要可能产生模型费用。
++        {priceCost?.tiers?.length?" 长价按实际输入跨越该模型费率分界计算，选档本身不收费。":""}
++      </div>
++      <div role="status" style={{fontSize:"0.9em",marginTop:4}}>{pending?"正在保存…":busy?"当前会话运行中，结束后可修改。":status}</div>
++    </section>
++  );
++}
+--- /dev/null
++++ b/plugins/transcript/context-budget.test.ts
+@@ -0,0 +1,97 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { budgetChoices, budgetPolicy, budgetTarget, readBudget, changeBudget, MAX_BUDGET, ECONOMY_BUDGET, isLongPricedModel, longDefaultSettings, budgetChoicesFor, hasLongPriceRisk, crossedPriceTiers, budgetPriceTiers, LONG_PROVIDER_ID } from "./context-budget.ts";
++
++test("272K model exposes fixed presets below model maximum", () => {
++ assert.deepEqual(budgetChoices(272000), [128000,MAX_BUDGET]);
++});
++test("exact maximum is deduplicated and larger presets hidden", () => {
++ assert.deepEqual(budgetChoices(128000), [MAX_BUDGET]);
++ assert.deepEqual(budgetChoices(32000), [MAX_BUDGET]);
++ assert.deepEqual(budgetChoices(1050000), [128000,272000,512000,1000000,MAX_BUDGET]);
++});
++test("no choices when model context is missing or invalid", () => {
++ for(const v of [undefined,null,NaN,Infinity,-1,0,1.5]) assert.deepEqual(budgetChoices(v),[]);
++});
++test("preserves safe reserve and triggers background compaction at nominal threshold", () => {
++ assert.deepEqual(budgetPolicy(272000,128000),{enabled:true,reserveTokens:16384,keepRecentTokens:20000,backgroundTokens:127616});
++ assert.equal(budgetTarget(272000,budgetPolicy(272000,128000)),128000);
++ assert.equal(budgetTarget(280000,budgetPolicy(280000,272000)),263616);
++ assert.equal(budgetPolicy(280000,272000).backgroundTokens,0);
++});
++test("rejects hidden or invalid budget requests", () => {
++ for(const v of [0,32001,272000,512000,NaN]) assert.throws(()=>budgetPolicy(272000,v));
++});
++test("model-specific choices roundtrip without altering another model or global policy", () => {
++ const saved={keepRecentTokens:12345, modelOverrides:{"provider/other":{backgroundTokens:113}}};
++ const changed=changeBudget(saved,"provider/model",272000,128000);
++ assert.equal(readBudget(changed,"provider/model",272000),128000);
++ assert.equal(changed.keepRecentTokens,12345);
++ assert.deepEqual(changed.modelOverrides["provider/other"],{backgroundTokens:113});
++ assert.deepEqual(saved,{keepRecentTokens:12345,modelOverrides:{"provider/other":{backgroundTokens:113}}});
++ assert.equal(readBudget(changed,"provider/other",272000),"custom");
++ assert.equal(readBudget(changed,"provider/new",272000),MAX_BUDGET);
++});
++test("model maximum only removes the target override and returns null for empty settings", () => {
++ const changed=changeBudget(null,"provider/model",272000,128000);
++ assert.equal(changeBudget(changed,"provider/model",272000,MAX_BUDGET),null);
++ const saved={enabled:false,modelOverrides:{"provider/other":{enabled:false},"provider/model":{enabled:true}}};
++ assert.deepEqual(changeBudget(saved,"provider/model",272000,MAX_BUDGET),{enabled:false,modelOverrides:{"provider/other":{enabled:false}}});
++});
++test("changed underlying model window does not mislabel stale policy", () => {
++ const changed=changeBudget(null,"provider/model",280000,272000);
++ assert.equal(readBudget(changed,"provider/model",128000),"custom");
++});
++
++const longKey = LONG_PROVIDER_ID+"/gpt-6-luna";
++test("verified long-priced model defaults to the old economic threshold", () => {
++ assert.equal(isLongPricedModel(longKey,1050000), true);
++ assert.equal(isLongPricedModel(longKey,272000), false);
++ assert.equal(isLongPricedModel("other/gpt-6-luna",1050000), false);
++ assert.equal(readBudget(null,longKey,1050000),ECONOMY_BUDGET);
++ const defaults=longDefaultSettings([longKey]);
++ assert.equal(budgetTarget(1050000,defaults.modelOverrides[longKey]),222848);
++ assert.equal(defaults.modelOverrides[longKey].reserveTokens,128000);
++ assert.deepEqual(budgetChoicesFor(longKey,1050000),[128000,ECONOMY_BUDGET,512000,1000000,MAX_BUDGET]);
++});
++test("long-priced model maximum is explicit, persistent and capped safely", () => {
++ const long=changeBudget(null,longKey,1050000,MAX_BUDGET);
++ assert.equal(readBudget(long,longKey,1050000),MAX_BUDGET);
++ assert.equal(budgetTarget(1050000,long.modelOverrides[longKey]),922000);
++ const million=changeBudget(long,longKey,1050000,1000000);
++ assert.equal(readBudget(million,longKey,1050000),1000000);
++ assert.equal(budgetTarget(1050000,million.modelOverrides[longKey]),889232);
++ assert.equal(changeBudget(million,longKey,1050000,ECONOMY_BUDGET),null);
++ assert.equal(readBudget(null,longKey,1050000),ECONOMY_BUDGET);
++});
++
++const dynamicCost={input:2,output:4,cacheRead:.2,cacheWrite:2,tiers:[{inputTokensAbove:272000,input:4,output:6,cacheRead:.4,cacheWrite:4}]};
++test("premium pricing warning follows each model's actual prices",()=>{
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,272000),false);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,128000),false);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,512000),true);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,1000000),true);
++ assert.equal(hasLongPriceRisk(dynamicCost,1050000,MAX_BUDGET),true);
++ assert.equal(hasLongPriceRisk(undefined,1050000,MAX_BUDGET),false);
++ const other={...dynamicCost,tiers:[{...dynamicCost.tiers[0],inputTokensAbove:500000},{...dynamicCost.tiers[0],inputTokensAbove:800000}]};
++ assert.equal(budgetPriceTiers(other,1050000,512000).length,1);
++ assert.equal(budgetPriceTiers(other,1050000,1000000).length,2);
++ assert.equal(crossedPriceTiers(other,500000).length,0);
++ assert.equal(crossedPriceTiers(other,500001).length,1);
++});import * as display from "./context-budget.ts";
++test("meter uses selected nominal budget, not the physical model window",()=>{
++ assert.equal(display.budgetDisplaySize(1050000,272000),272000);
++ assert.equal(display.budgetDisplaySize(1050000,512000),512000);
++ assert.equal(display.budgetDisplaySize(1050000,1000000),1000000);
++ assert.equal(display.budgetDisplaySize(1050000,MAX_BUDGET),1050000);
++ assert.equal(display.budgetDisplaySize(128000,MAX_BUDGET),128000);
++ assert.equal(display.budgetDisplaySize(1050000,"custom"),1050000);
++});
++test("long model settings select distinct actual compaction thresholds",()=>{
++ for(const [preset,target] of [[128000,128000],[272000,222848],[512000,512000],[1000000,889232],[MAX_BUDGET,922000]] as const){
++  const settings=changeBudget(null,longKey,1050000,preset);
++  const policy=settings?.modelOverrides?.[longKey]??longDefaultSettings([longKey]).modelOverrides?.[longKey];
++  assert.equal(1050000-policy.reserveTokens-policy.backgroundTokens,target);
++  assert.equal(readBudget(settings,longKey,1050000),preset);
++ }
++});
+--- /dev/null
++++ b/plugins/transcript/context-budget.ts
+@@ -0,0 +1,99 @@
++// Context-budget presets are local compaction targets, not provider window overrides.
++export const MAX_BUDGET = "max" as const;
++export const ECONOMY_BUDGET = 272_000 as const;
++export type ContextBudget = number | typeof MAX_BUDGET;
++export type ShownContextBudget = ContextBudget | "custom";
++
++export type BudgetPolicy = {enabled?:boolean; reserveTokens?:number; keepRecentTokens?:number; backgroundTokens?:number};
++export type BudgetSettings = BudgetPolicy & {modelOverrides?:Record<string,BudgetPolicy>};
++const PRESETS = [128_000,272_000,512_000,1_000_000] as const;
++export const LONG_MODELS = [
++  "gpt-5.4","gpt-5.4-pro","gpt-5.5","gpt-5.5-pro","gpt-5.6-luna","gpt-5.6-sol","gpt-5.6-terra",
++  "gpt-6-astra","gpt-6-luna","gpt-6-sol","gpt-6.1-sol","gpt-6.1-terra",
++  "gpt-6.2-astra","gpt-6.2-sol","gpt-6.3-astra",
++] as const;
++export const LONG_WINDOW = 1_050_000;
++export const LONG_INPUT_LIMIT = 922_000;
++export const LONG_ECONOMY_TARGET = 222_848;
++export const LONG_BACKGROUND_MARGIN = 32_768;
++export const LONG_PROVIDER_ID = "__HERMES_PROVIDER_UUID__";
++const LONG_KEYS = new Set<string>(LONG_MODELS.map(id=>LONG_PROVIDER_ID+"/"+id));
++export function isLongPricedModel(key: string|undefined, window: unknown): boolean {
++  return window === LONG_WINDOW && key!==undefined && LONG_KEYS.has(key);
++}
++function knownWindow(window: unknown): window is number {
++  return typeof window === "number" && Number.isSafeInteger(window) && window > 0;
++}
++export function budgetChoices(window: unknown): readonly ContextBudget[] {
++  return knownWindow(window) ? [...PRESETS.filter(budget=>budget<window), MAX_BUDGET] : [];
++}
++export function budgetChoicesFor(key:string|undefined, window: unknown): readonly ContextBudget[] {
++  return budgetChoices(window);
++}
++export function budgetPolicy(window:number,budget:number): Required<BudgetPolicy> {
++  if (!budgetChoices(window).includes(budget)) throw new RangeError("Unsupported context budget");
++  const reserveTokens=Math.max(1,Math.min(16_384,Math.floor(window/8)));
++  const blocking=window-reserveTokens;
++  const target=Math.min(budget,blocking);
++  return {enabled:true,reserveTokens,keepRecentTokens:Math.min(20_000,Math.max(4_000,Math.floor(target/4))),backgroundTokens:blocking-target};
++}
++/** Long priced models reserve output headroom; 1M preset retains background margin, max uses blocking threshold. */
++export function longPolicy(budget:ContextBudget): Required<BudgetPolicy> {
++  if (!budgetChoicesFor(LONG_PROVIDER_ID+"/gpt-6-luna",LONG_WINDOW).includes(budget)) throw new RangeError("Unsupported long context budget");
++  const target=budget===ECONOMY_BUDGET?LONG_ECONOMY_TARGET:budget===MAX_BUDGET?LONG_INPUT_LIMIT:Math.min(budget,LONG_INPUT_LIMIT-LONG_BACKGROUND_MARGIN);
++  return {enabled:true,reserveTokens:LONG_WINDOW-LONG_INPUT_LIMIT,keepRecentTokens:Math.min(20_000,Math.max(4_000,Math.floor(target/4))),backgroundTokens:LONG_INPUT_LIMIT-target};
++}
++export function longDefaultSettings(keys: readonly string[]): BudgetSettings {
++  return {modelOverrides:Object.fromEntries(keys.map(key=>[key,longPolicy(ECONOMY_BUDGET)]))};
++}
++export function budgetPolicyFor(key: string|undefined, window:number,budget:ContextBudget): Required<BudgetPolicy>|undefined {
++  return isLongPricedModel(key,window)?longPolicy(budget):typeof budget==="number"?budgetPolicy(window,budget):undefined;
++}
++export function budgetTarget(window:number,policy:Required<BudgetPolicy>):number {
++  return window-policy.reserveTokens-policy.backgroundTokens;
++}
++function samePolicy(left:BudgetPolicy,right:Required<BudgetPolicy>):boolean {
++  return left.enabled===right.enabled&&left.reserveTokens===right.reserveTokens&&left.keepRecentTokens===right.keepRecentTokens&&left.backgroundTokens===right.backgroundTokens;
++}
++export function readBudget(settings:BudgetSettings|null|undefined,key:string,window:unknown):ShownContextBudget {
++  const saved=settings?.modelOverrides?.[key];
++  if(saved===undefined)return isLongPricedModel(key,window)?ECONOMY_BUDGET:MAX_BUDGET;
++  if(!knownWindow(window))return "custom";
++  for(const budget of budgetChoicesFor(key,window)){
++    const policy=budgetPolicyFor(key,window,budget);
++    if(policy&&samePolicy(saved,policy))return budget;
++  }
++  return "custom";
++}
++/** Only the selected model's policy changes; economy clears the explicit override to the run default. */
++export function changeBudget(settings:BudgetSettings|null|undefined,key:string,window:number,budget:ContextBudget):BudgetSettings|null {
++  if(!key||!budgetChoicesFor(key,window).includes(budget))throw new RangeError("Unsupported context budget");
++  const {modelOverrides,...common}=settings??{};
++  const models={...modelOverrides};
++  const policy=budgetPolicyFor(key,window,budget);
++  if((isLongPricedModel(key,window)&&budget===ECONOMY_BUDGET)||policy===undefined)delete models[key];
++  else models[key]=policy;
++  const next={...common,...(Object.keys(models).length?{modelOverrides:models}:{})};
++  return Object.keys(next).length?next:null;
++}
++
++export type PriceRates = {input:number;output:number;cacheRead:number;cacheWrite:number};
++export type PriceTier = PriceRates & {inputTokensAbove:number};
++export type PriceCost = PriceRates & {tiers?:readonly PriceTier[]};
++/** Only price tiers with increased rates are warnings; the pricing model's threshold is authoritative. */
++export function crossedPriceTiers(cost:PriceCost|undefined, tokens:number|undefined):readonly PriceTier[] {
++  if(!cost || tokens===undefined)return [];
++  return (cost.tiers??[]).filter(tier=>Number.isFinite(tier.inputTokensAbove)&&tier.inputTokensAbove>0&&tokens>tier.inputTokensAbove&&
++    (["input","output","cacheRead","cacheWrite"] as const).some(key=>tier[key]>cost[key]))
++    .sort((a,b)=>a.inputTokensAbove-b.inputTokensAbove);
++}
++export function budgetPriceTiers(cost:PriceCost|undefined,window:unknown,budget:ShownContextBudget):readonly PriceTier[] {
++  return crossedPriceTiers(cost,budget===MAX_BUDGET&&knownWindow(window)?window:typeof budget==="number"?budget:undefined);
++}
++export function hasLongPriceRisk(cost:PriceCost|undefined,window:unknown,budget:ShownContextBudget):boolean {
++  return budgetPriceTiers(cost,window,budget).length>0;
++}
++/** Nominal selected budget for the meter; actual compaction threshold is presented separately. */
++export function budgetDisplaySize(window: number | null | undefined, budget: ShownContextBudget): number | null | undefined {
++  return knownWindow(window) && typeof budget === "number" ? Math.min(window,budget) : window;
++}
+--- a/plugins/transcript/contract.web.ts
++++ b/plugins/transcript/contract.web.ts
+@@ -1031,6 +1031,12 @@
+ 	readonly insert: (value: string | readonly ComposerSegment[]) => void;
+ 	/** Puts the focus back in the text, at the caret. */
+ 	readonly focus: () => void;
++	/** Optional voice dictation bridge; writes and submits the actual composer draft, never a separate chat. */
++	readonly voiceDraft?: {
++		readonly read: () => { readonly text: string; readonly hasChips: boolean };
++		readonly append: (text: string) => boolean;
++		readonly submitAgent: () => boolean;
++	};
+ };
+ 
+ /**
+--- a/plugins/transcript/figures.tsx
++++ b/plugins/transcript/figures.tsx
+@@ -7,9 +7,11 @@
+ // without its figure and hides the cache hit rate, so the model picker beside them keeps room: the context's popover
+ // then shows the cache's detail below its own.
+ 
++import type { SessionId } from "@earendil-works/pi-roam/v1";
++import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
++import { budgetLabel, ContextBudgetPicker, useContextBudget, LongPriceBadge, priceTooltip, tokens } from "./context-budget-control.tsx";
++import { budgetDisplaySize, budgetPriceTiers, crossedPriceTiers } from "./context-budget.ts";
+ import { Meter, Skeleton } from "@earendil-works/elanor-react";
+-import type { SessionId } from "@earendil-works/pi-roam/v1";
+-import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+ import { SessionSpend, type Spend } from "@earendil-works/pi-roam/v1/sessions";
+ import {
+ 	ErrorLine,
+@@ -44,14 +46,17 @@
+ export function ConversationFigures({
+ 	model,
+ 	size,
+-	session,
+-	conversation,
++	session, conversation, choice, busy, priceCost,
+ }: {
+ 	readonly model: ConversationModel;
+ 	readonly size: number | null | undefined;
+ 	readonly session: SessionId;
+ 	readonly conversation: ConversationKey;
+-}) {
++	readonly choice: ModelChoice | null | undefined;
++	readonly busy: boolean;
++  readonly priceCost?: import("./context-budget.ts").PriceCost;
++}) {
++	const budget = useContextBudget({session, conversation, choice, size, busy, priceCost});
+ 	const { t } = useMessages(messages);
+ 	const state = useSyncExternalStore(model.subscribe, () => model.state());
+ 	const items = useSyncExternalStore(model.subscribe, () => model.items());
+@@ -61,28 +66,30 @@
+ 	// What a view that isn't there or isn't current says is the transcript's: the figures wait for a current one.
+ 	const loading = state !== "ready";
+ 	const rate = last === undefined ? null : (cacheHitRate(last) ?? null);
+-	const share = shareOf(context, size);
++	const displayedSize = budgetDisplaySize(size,budget.selected);
++	const share = shareOf(context, displayedSize);
+ 	const semantic = share === undefined || share < 0.8 ? "neutral" : share < 0.95 ? "warning" : "negative";
+ 	const cacheTrigger = useRef<HTMLButtonElement>(null);
++  const selectedPrice=priceTooltip(priceCost,budgetPriceTiers(priceCost,size,budget.selected));
++  const actualPrice=priceTooltip(priceCost,crossedPriceTiers(priceCost,context));
+ 	return (
+ 		<div className={styles.figures} data-composer-figures="">
+ 			<Figure
+ 				detail={
+ 					<>
+-						<ContextDetail context={context} size={size} />
++						<ContextDetail context={context} size={displayedSize} />
++						<ContextBudgetPicker budget={budget} />
+ 						<WhileHidden trigger={cacheTrigger}>
+ 							<CacheDetail heading="part" last={last} prompts={prompts} />
+ 						</WhileHidden>
+ 					</>
+ 				}
+ 				kind="context"
+-				name={
+-					loading || size === undefined
++				name={(loading || size === undefined
+ 						? t("contextName")
+ 						: context === undefined
+ 							? t("contextUnknownName")
+-							: t("contextFigureName", context, size)
+-				}
++							: t("contextFigureName", context, displayedSize)) + (budget.choices.length && size != null ? ` · 点击调整上下文预算：${budgetLabel(budget.selected, size, budget.key)}` : "") + (selectedPrice ? ` · ${selectedPrice}` : "")}
+ 			>
+ 				{/*
+ 				 * Near the window's end, where compaction comes: a warning from 80%, negative from 95%. Hidden from
+@@ -101,7 +108,10 @@
+ 				</Meter.Root>
+ 				<Shown loading={loading || size === undefined} sample="0.0K/000K">
+ 					{context === undefined ? t("noFigure") : t("tokenCount", context)}
+-					{t("contextSize", size ?? null)}
++					{displayedSize!=null ? `/${tokens(displayedSize)}` : t("contextSize", null)}
++					{size != null && budget.choices.length ? <span data-context-budget-current="" title="点击调整上下文预算">{budget.selected === "max" ? " ▾" : ` · ${budgetLabel(budget.selected, size, budget.key)} ▾`}</span> : null}
++          {selectedPrice ? <> <LongPriceBadge title={selectedPrice} /></> : null}
++          {actualPrice ? <> <LongPriceBadge title={"当前记录的上下文可能超过下一次输入的费率分界；"+actualPrice} actual /></> : null}
+ 				</Shown>
+ 			</Figure>
+ 			<Figure
+@@ -199,7 +209,7 @@
+ 	const popup = usePopup();
+ 	return (
+ 		<Popover.Root popup={popup}>
+-			<Popover.Trigger aria-label={name} className={styles.figure} data-figure={kind} ref={triggerRef}>
++			<Popover.Trigger aria-label={name} title={kind === "context" ? name : undefined} className={styles.figure} data-figure={kind} ref={triggerRef}>
+ 				{children}
+ 			</Popover.Trigger>
+ 			<Popover.Portal>
+@@ -218,7 +228,7 @@
+ type PartKey = "used" | "read" | "written" | "input" | "output";
+ 
+ /**
+- * The context in detail: the part used and the room left of the model's window (`size`); `context` undefined: not
++ * The context in detail: the part used and the room left of the selected nominal budget (`size`); `context` undefined: not
+  * known until earlier messages load.
+  */
+ function ContextDetail({ context, size }: { context: number | undefined; size: number | null | undefined }) {
+@@ -231,8 +241,8 @@
+ 			figure={share === undefined ? used : t("contextShare", share)}
+ 			foot={
+ 				<Foot label={t("contextFree")}>
+-					{known && context !== undefined ? t("tokenCount", Math.max(size - context, 0)) : t("noFigure")}
+-					{known ? <span className={styles.of}> {t("contextOf", size)}</span> : null}
++					{known && context !== undefined ? tokens(Math.max(size - context, 0)) : t("noFigure")}
++					{known ? <span className={styles.of}> / {tokens(size)}</span> : null}
+ 				</Foot>
+ 			}
+ 			parts={[{ key: "used", label: t("contextUsed"), value: context ?? 0, shown: used }]}
+--- a/plugins/transcript/plugin.json
++++ b/plugins/transcript/plugin.json
+@@ -4,5 +4,5 @@
+ 	"title": "Transcript",
+ 	"description": "A conversation's transcript and the composer, with its buttons, completions and attachments.",
+ 	"icon": "forum",
+-	"requires": ["pi.sessions", "pi.mentions"]
++	"requires": ["pi.sessions", "pi.mentions", "pi.files"]
+ }
+--- a/plugins/transcript/session-composer.tsx
++++ b/plugins/transcript/session-composer.tsx
+@@ -193,11 +193,12 @@
+ 		[],
+ 	);
+ 	const size = contextWindow(shownModels, choice.chosen);
++  const priceCost=shownModels?.find(row=>row.provider===choice.chosen?.provider)?.models.find(info=>info.model===choice.chosen?.model)?.cost;
+ 	const footer = useMemo(
+ 		() => (
+ 			<ComposerFooterView
+ 				BuiltIn={ComposerFooterImpl}
+-				figures={<ConversationFigures conversation={conversation} model={model} session={session} size={size} />}
++				figures={<ConversationFigures model={model} size={size} session={session} conversation={conversation} choice={choice.chosen} busy={busy} priceCost={priceCost} />}
+ 				location={<SessionLocation conversation={conversation} look="icon" session={session} />}
+ 				pickers={
+ 					<FooterPicker
+@@ -210,7 +211,7 @@
+ 				}
+ 			/>
+ 		),
+-		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size],
++		[shownModels, setter, choice.chosen, choice.choose, session, conversation, model, size, busy, priceCost],
+ 	);
+ 	// The feed's Configure, whose `compact` runs through an action of its own on it: the feed stays held while a
+ 	// compaction is out (the composer's own action, which runs `send`, names no object). `overlap`: a second one while
+--- a/plugins/translations/catalogs/zh-Hans/home.ts
++++ b/plugins/translations/catalogs/zh-Hans/home.ts
+@@ -7,6 +7,13 @@
+ 	namespace: "pi.home",
+ 	locale: "zh-Hans",
+ 	messages: {
++    recentSessionsTitle:"最近会话",
++    allSessions:"全部会话",
++    unnamedSession:"未命名会话",
++    recentLoading:"正在加载最近会话…",
++    recentUnavailable:"暂时无法加载最近会话。",
++    recentEmpty:"暂无最近会话，打开编程开始新会话。",
++    recentPartial:"部分最近会话暂时无法加载。",
+ 		app: "主页",
+ 		taglineCraft: "随心创造",
+ 		taglineWith: "与任何人，",

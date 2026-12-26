@@ -11,11 +11,13 @@ import {
 	type MarkdownFileReferenceProps,
 	type MarkdownHeadingProps,
 	type MarkdownInlineCodeProps,
+	type MarkdownImageProps,
 	type MarkdownLinkProps,
 	type MarkdownMentionProps,
 	markdownComponents,
 	useMarkdownBlockOpen,
 } from "@earendil-works/elanor-markdown/react";
+import { artifactLinkMarker, artifactLinkPath, explicitArtifactPath, localArtifactPath } from "../files/artifact-policy.ts";
 import { Heading, InlineCode } from "@earendil-works/elanor-react";
 import { useLinkHref } from "@earendil-works/pi-roam/v1/web";
 import {
@@ -30,9 +32,9 @@ import {
 	useCallback,
 	useSyncExternalStore,
 } from "react";
-import { type AnswerMentions, codeOf, KnownMentionsContext, runView } from "./answer-chips.tsx";
+import { type AnswerMentions, codeOf, KnownMentionsContext, PathChip, runView } from "./answer-chips.tsx";
 import styles from "./answer-markdown.module.css";
-import { NO_LABELS, runsOf } from "./answer-mentions.ts";
+import { NO_LABELS, pathOf, runsOf } from "./answer-mentions.ts";
 import { ANSWER_TAGS } from "./rows.ts";
 
 /**
@@ -79,9 +81,10 @@ function useAsWritten(): boolean {
 
 type LinkHref = (path: string) => string;
 
-function addressOf(_url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
-	// Only a web or mail address links; a `file:` link stays its words (an answer's paths are its code spans').
-	return address === null ? null : linked(address, href);
+function addressOf(url: string, _kind: "link" | "image", address: string | null, href: LinkHref): string | null {
+	// Never navigate to file:; keep its local target through Elanor's parser for the permission-checked chip.
+	const artifact=artifactLinkMarker(url);
+	return artifact ?? (address === null ? null : linked(address, href));
 }
 
 // A framing host takes the path and query, not the fragment. Without a link base, keep the original address.
@@ -110,10 +113,28 @@ function AnswerHeading({ depth, children }: MarkdownHeadingProps) {
 /** A web or mail address as Elanor's link; a local one (a path, a `#fragment`) as its words: no link to a file. */
 function AnswerLink(props: MarkdownLinkProps) {
 	const words = <InLinkWords value={true}>{props.children}</InLinkWords>;
+	const mentions=use(KnownMentionsContext);
+	const written=useAsWritten();
+	const marked=props.target.kind === "web" ? artifactLinkPath(props.target.href) : undefined;
+	const path=marked ?? (props.target.kind === "local" ? (pathOf(props.target.raw)??explicitArtifactPath(props.target.raw)??localArtifactPath(props.target.raw)) : undefined);
+	if(path&&mentions&&!written)return <PathChip path={path} label={path} written={words} where={mentions.where}/>;
+	// The private marker is not a real route. Do not let it become a link, including while streaming.
+	if(marked)return words;
 	return props.target.kind === "web" ? <ElanorLink {...props}>{words}</ElanorLink> : words;
 }
 
 const ElanorLink = markdownComponents.link;
+const ElanorImage = imageLinks.image;
+
+/** A local Markdown image is the same permission-checked artifact as a file link. */
+function AnswerImage(props: MarkdownImageProps) {
+	const mentions=use(KnownMentionsContext);
+	const written=useAsWritten();
+	const path=artifactLinkPath(props.src);
+	if(!path)return <ElanorImage {...props}/>;
+	if(!mentions||written||props.inLink)return props.alt;
+	return <PathChip path={path} label={path} written={props.alt} where={mentions.where}/>;
+}
 
 function AnswerCode({ code }: MarkdownInlineCodeProps) {
 	const mentions = use(KnownMentionsContext);
@@ -244,6 +265,7 @@ function drawRun(run: readonly TextPiece[], mentions: AnswerMentions, out: React
 /** What the answer draws differently from Elanor's defaults; a constant, so no block draws again for it. */
 const COMPONENTS: Partial<MarkdownComponents> = {
 	...imageLinks,
+	image: AnswerImage,
 	heading: AnswerHeading,
 	paragraph: withChips(markdownComponents.paragraph),
 	listItem: withChips(markdownComponents.listItem),

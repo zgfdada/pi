@@ -51,6 +51,7 @@ import { ModelsRows } from "./models-act.tsx";
 import { EASE_IN_OUT, EASE_OUT, M, reducedMotion, rise, settled, sink } from "./motion.ts";
 import { ProviderChoice, type SignedIn } from "./provider-choice.tsx";
 import { RadiusRows } from "./radius-rows.tsx";
+import { RecentSessions } from "./recent-sessions.tsx";
 import { type Steps, stopped, useScript } from "./script.ts";
 import { type Link, LinkWire, MapWires } from "./wires.tsx";
 
@@ -482,6 +483,7 @@ export function FirstRun({ pi, things, providers, radius, entrance, mode = "firs
 				/>
 				{narrow || returning ? null : <LinkWire act={view.act} link={view.link} stageRef={parts.stage} />}
 			</div>
+			{returning ? <RecentSessions pi={pi} /> : null}
 		</div>
 	);
 }

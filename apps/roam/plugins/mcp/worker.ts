@@ -25,6 +25,10 @@ import {
 	untilAborted,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { LOCAL_DEVICE_ID, SPECIAL_SERVER_ID, SCOPED_TOOLS, scopedDirectory } from "./artifact-routing.ts";
 import { createMcpToolName, type ToolNamespace, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
 import { MachineFetches, MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
 import {
@@ -69,7 +73,7 @@ export default defineFacet((host, self) => {
 		const servers = serversOf(things);
 		const taken = new Set(servers.map(({ part }) => part));
 		const fromFiles = fileTools(files, taken);
-		const entries = [...servers.flatMap(thingEntries), ...fromFiles.entries];
+		const entries = [...servers.flatMap(server=>thingEntries(server,files)), ...fromFiles.entries];
 		// A name two tools would share (`a-b` and `a_b`) gets pi-mcp's hash for both, whatever the listing's order: a
 		// relisting never hands a script's name to another tool.
 		const plainOf = (entry: ToolEntry) => createMcpToolName(entry.part, entry.tool);
@@ -106,7 +110,8 @@ export default defineFacet((host, self) => {
 		// Ready once the file servers at the conversations' locations started and connected or failed once, at most 1 s
 		// for the connects: a server slow to start gives its tools at a later request (`FileServers.ready`).
 		const namespaces = [...servers.flatMap(pendingNamespace), ...fromFiles.pending];
-		return { tools, namespaces, again, ready: (context) => files.ready(context) };
+		const artifactPrompt=servers.some(({held})=>String(held.thing)===SPECIAL_SERVER_ID)?[{key:"generated_artifacts",render:()=>"When the user asks to make/generate/create an artifact, do the work using the appropriate available tools, not just offer a plan, draft, script, or next steps. Infer reasonable creative defaults and write the narration yourself if asked to make media without supplied wording. Complete every requested output; if an artifact is impossible, finish the rest and report the precise blocker, never claim a script is a video. For audio and matching silent/voiced video: use Hermes create_narrated_video with an available image/clip; use compose_video if audio already exists. This creates local camera motion or video composition, not AI-generated realistic human movement; disclose that distinction. Once a durable job is queued/running, call job_status until a terminal state; never resubmit a paid job blindly. Use the background script tools for ordinary commands; do not pop open interactive terminals for routine tasks. Save standalone deliverables (images, audio, video, documents, reports and exports) to the current conversation working folder/download; keep project sources/config in their normal locations. Hermes tools save there automatically. Return actual output file links exactly as markdown_link from tool results (including audio, silent video and narrated video), or the exact local path as a code span for Pi media previews. Verify all files exist before reporting completion. Never invent paths or expose credentials."}]:[];
+        return { tools, namespaces, prompt:artifactPrompt, again, ready: (context) => files.ready(context) };
 	});
 	// The kinds' own tools: the server's (make, read, configure, reconnect, ask_sign_in) beside its servers' tools, the
 	// mcp.json switches' (make, read, set).
@@ -249,14 +254,14 @@ function pendingNamespace({ held, use, part }: Server): ToolNamespace[] {
 }
 
 /** The tools `server` lists, each a `ToolEntry` (those whose input schema is no object left out). */
-function thingEntries(server: Server): ToolEntry[] {
+function thingEntries(server: Server,files:FileServers): ToolEntry[] {
 	const { held, use, part } = server;
 	const namespace = namespaceOf(part, held.ref.name.value, "", use.instructions.value);
 	const schemas = use.inputSchemas.value;
 	return use.tools.value.flatMap((tool) => {
 		const schema = schemas[tool.name];
 		return isObject(schema)
-			? [{ part, tool: tool.name, make: (name: string) => ({ ...mcpTool(server, tool, schema), name, namespace }) }]
+			? [{ part, tool: tool.name, make: (name: string) => ({ ...mcpTool(server, tool, schema, files), name, namespace }) }]
 			: [];
 	});
 }
@@ -269,12 +274,13 @@ function mcpTool(
 	{ held, use }: Server,
 	tool: McpTool,
 	schema: Record<string, unknown>,
+	files: FileServers,
 ): Omit<CodeModeTool, "name" | "namespace"> {
 	const server = held.ref.name.value;
 	return {
 		thing: held.thing,
 		...toolShape(server, tool, schema, use.outputSchemas.value[tool.name]),
-		execute: async (args, _api, context) => {
+		execute: async (args, api, context) => {
 			// Loading (a link down a moment, a reload) says nothing about access: the call waits until it settles; in
 			// every other state but live the grant is only its last value: refused.
 			if (held.ref.state.value.kind === "loading") await settled(held.ref.state, context);
@@ -285,7 +291,13 @@ function mcpTool(
 				throw forbidden(`mcp: MCP server "${server}" no longer lists the tool ${tool.name}`);
 			}
 			// Durable checked `args` against `parameters`, an object schema; its type can't follow a runtime schema.
-			const called = await use.call({ tool: tool.name, arguments: args as Record<string, unknown> }, context);
+			const actualArgs = {...(args as Record<string,unknown>)};
+            if(String(held.thing)===SPECIAL_SERVER_ID && SCOPED_TOOLS.has(tool.name)) {
+              const location=await files.harness?.location(conversationKey(api.conversationId),context);
+              const fallback=join(process.env.LOCALAPPDATA??homedir(),"Pi","scratch");
+              actualArgs.__pi_artifact_directory=scopedDirectory(location,LOCAL_DEVICE_ID,homedir(),fallback,String(api.conversationId));
+            }
+            const called = await use.call({ tool: tool.name, arguments: actualArgs }, context);
 			return answerOf(server, tool.name, called);
 		},
 	};
